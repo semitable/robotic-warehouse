@@ -91,7 +91,7 @@ Any collisions are resolved in a way that allows for maximum mobility. When two 
 ![](docs/img/collision1.gif)  |  ![](docs/img/collision2.gif)  |  ![](docs/img/collision3.gif)
 
 ## Rewards
-At any time, a set number of containers R is requested. A requested container delivered to a goal at ground level earns +10, and another container is sampled for the request queue. Action and blocked-move costs are listed in [Quick testing](#quick-testing). By default the reward is individual; global and two-stage reward modes are also available. In two-stage mode, +5 is awarded on delivery and +5 when the container is returned to storage, before action costs.
+At any time, a set number of containers R is requested. A requested container delivered to a goal at ground level earns +10, and another container is sampled for the request queue. A container that a drone is currently carrying is never sampled as a new request. Action and blocked-move costs are listed in [Quick testing](#quick-testing). By default the reward is individual; global and two-stage reward modes are also available. In two-stage mode, +5 is awarded on delivery and +5 when the container is returned to storage, before action costs.
 
 # Environment Parameters
 

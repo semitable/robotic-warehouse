@@ -1015,7 +1015,14 @@ class Warehouse(gym.Env):
             self.deliveries_completed += 1
             deliveries_this_step += 1
             # remove from queue and replace it
-            candidates = [s for s in self.shelfs if s not in self.request_queue]
+            # carried containers are excluded: a drone holding one on a goal would
+            # otherwise be paid for a delivery it never made
+            carried = {a.carrying_shelf for a in self.agents if a.carrying_shelf}
+            candidates = [s for s in self.shelfs
+                          if s not in self.request_queue and s not in carried]
+            if not candidates:
+                # tiny custom layouts: fall back to the previous candidate set
+                candidates = [s for s in self.shelfs if s not in self.request_queue]
             new_request = self.np_random.choice(candidates)
             self.request_queue[self.request_queue.index(shelf)] = new_request
             # also reward the agents
