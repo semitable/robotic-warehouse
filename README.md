@@ -74,7 +74,7 @@ The default per-agent observation is local, covering a configurable square (3×3
 - The location and rotation of other robots.
 - Shelves and whether they are currently in the request queue.
 
-For a centralized global observation that includes altitude and both drones, use `CentralizedWarehouse` from `rware.utils.wrappers`. See [required_changes_to_env.md](required_changes_to_env.md) for the state format and an example.
+For a centralized global observation that includes altitude and all drones, use `CentralizedWarehouse` from `rware.utils.wrappers`. It works for any number of drones; the joint action is the row-major index of the per-drone actions (`a0 * 7 + a1` for two drones), and `joint_to_agent_actions` / `agent_to_joint_action` convert between the two. The state format is described in the wrapper's docstring. Pass `include_layout=False` to leave the fixed highway and goal maps out of the state.
 
 ## Action Masks
 `info["action_mask"]` from `reset` and `step` holds a boolean mask of shape `(n_agents, 7)`; `env.unwrapped.get_action_masks()` returns the same array. An action is masked when the current state alone guarantees it has no effect: moving off the grid, entering a stationary container while loaded at ground level, loading or unloading where it is not allowed, ascending under a container or at flight level, and descending onto a container or at ground level. Conflicts between drones depend on their simultaneous actions and are not masked.

@@ -6,11 +6,12 @@ import numpy as np
 from rware.warehouse import Action
 
 
-class CentralizedWarehouse(gym.Wrapper):
-    """Expose the full warehouse state and one joint action for two agents.
+class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
+    """Expose the full warehouse state and one joint action for all agents.
 
     The float32 observation has a stable order:
-    - row-major highway map, then row-major goal map;
+    - row-major highway map, then row-major goal map (only when
+      ``include_layout`` is True);
     - for each agent by ID: x, y, z (0 in 2D), direction, carried shelf ID
       (0 means none), and the two-stage delivery flag;
     - for each shelf by ID: x, y, requesting flag, carrying agent ID (0 if
@@ -18,45 +19,62 @@ class CentralizedWarehouse(gym.Wrapper):
     - elapsed steps, inactive steps, and deliveries completed (-1 when the
       corresponding limit or delivery target is off).
 
-    Shelf IDs and agent IDs are one-based, as in RWARE. The fixed layout and
-    episode limits are environment configuration. This wrapper requires two
-    agents with discrete, message-free actions and supports the original 2D
-    RWARE as well as the two-level version.
+    The joint action is the row-major index of the per-agent actions, so for
+    two agents with seven actions each it is ``a0 * 7 + a1``.
+    ``action_masks()`` and ``info["action_mask"]`` give the matching boolean
+    mask over joint actions. A joint action is valid when every agent's own
+    action is valid; conflicts between agents are resolved by the
+    environment.
 
-    ``action_masks()`` and ``info["action_mask"]`` give the boolean mask over
-    joint actions, in the same order as the joint action index. A joint action
-    is valid when every agent's own action is valid; conflicts between agents
-    are resolved by the environment.
+    Shelf IDs and agent IDs are one-based, as in RWARE. The wrapper requires
+    discrete, message-free actions and supports the original 2D RWARE as well
+    as the two-level version.
     """
 
-    def __init__(self, env):
-        super().__init__(env)
+    def __init__(self, env, include_layout: bool = True):
+        gym.utils.RecordConstructorArgs.__init__(self, include_layout=include_layout)
+        gym.Wrapper.__init__(self, env)
         warehouse = env.unwrapped
         spaces = env.action_space
-        if (warehouse.n_agents != 2 or warehouse.msg_bits != 0
+        if (warehouse.msg_bits != 0
                 or not isinstance(spaces, gym.spaces.Tuple)
-                or len(spaces.spaces) != 2
+                or len(spaces.spaces) != warehouse.n_agents
                 or not all(isinstance(space, gym.spaces.Discrete) and space.start == 0
                            for space in spaces.spaces)):
-            raise ValueError("CentralizedWarehouse requires two agents with discrete, message-free actions")
+            raise ValueError("CentralizedWarehouse requires discrete, message-free actions")
 
+        self.include_layout = include_layout
         self._action_counts = tuple(int(space.n) for space in spaces.spaces)
         self.action_space = gym.spaces.Discrete(math.prod(self._action_counts))
         self.reward_range = tuple(bound * warehouse.n_agents for bound in warehouse.reward_range)
         self._shelf_count = int(np.count_nonzero(warehouse.highways == 0))
         grid_cells = math.prod(warehouse.grid_size)
-        observation_size = 2 * grid_cells + 6 * warehouse.n_agents + 4 * self._shelf_count + 3
+        layout_size = 2 * grid_cells if include_layout else 0
+        observation_size = layout_size + 6 * warehouse.n_agents + 4 * self._shelf_count + 3
+        high = max(
+            *warehouse.grid_size,
+            self._shelf_count,
+            warehouse.n_agents,
+            warehouse.max_steps or 0,
+            warehouse.max_inactivity_steps or 0,
+            getattr(warehouse, "target_deliveries", None) or 0,
+        )
+        if warehouse.max_steps is None:
+            # without a step limit the elapsed and inactive counters are unbounded
+            high = np.inf
         self.observation_space = gym.spaces.Box(
-            low=-1, high=np.inf, shape=(observation_size,), dtype=np.float32
+            low=-1, high=high, shape=(observation_size,), dtype=np.float32
         )
 
     def _global_observation(self):
         warehouse = self.env.unwrapped
-        goals = np.zeros(warehouse.grid_size, dtype=np.float32)
-        for x, y in warehouse.goals:
-            goals[y, x] = 1
+        values = []
+        if self.include_layout:
+            goals = np.zeros(warehouse.grid_size, dtype=np.float32)
+            for x, y in warehouse.goals:
+                goals[y, x] = 1
+            values.extend((*warehouse.highways.ravel(), *goals.ravel()))
 
-        values = [*warehouse.highways.ravel(), *goals.ravel()]
         carriers = {}
         for agent in sorted(warehouse.agents, key=lambda agent: agent.id):
             shelf_id = agent.carrying_shelf.id if agent.carrying_shelf else 0
@@ -83,6 +101,12 @@ class CentralizedWarehouse(gym.Wrapper):
             joint = np.logical_and.outer(joint, mask).ravel()
         return joint
 
+    def joint_to_agent_actions(self, action) -> tuple:
+        return tuple(int(a) for a in np.unravel_index(int(action), self._action_counts))
+
+    def agent_to_joint_action(self, actions) -> int:
+        return int(np.ravel_multi_index(tuple(int(a) for a in actions), self._action_counts))
+
     def _with_mask(self, info):
         info = dict(info)
         info["agent_action_mask"] = info.get("action_mask", self.env.unwrapped.get_action_masks())
@@ -96,7 +120,7 @@ class CentralizedWarehouse(gym.Wrapper):
     def step(self, action):
         if not self.action_space.contains(action):
             raise ValueError(f"Invalid joint action: {action!r}")
-        actions = divmod(int(action), self._action_counts[1])
+        actions = self.joint_to_agent_actions(action)
         _, rewards, terminated, truncated, info = self.env.step(actions)
         # GLOBAL shares each delivery reward, but action costs remain per-agent.
         if self.env.unwrapped.reward_type.name == "GLOBAL":
