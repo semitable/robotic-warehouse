@@ -773,7 +773,52 @@ class Warehouse(gym.Env):
             return self._get_default_obs(agent)
 
     def _get_info(self):
-        return {}
+        return {"action_mask": self.get_action_masks()}
+
+    def get_action_masks(self) -> np.ndarray:
+        """Return a boolean mask of shape (n_agents, n_actions).
+
+        An action is marked invalid when the current state alone already
+        guarantees that it has no effect: moving off the grid, entering a
+        stationary container while loaded at ground level, loading or
+        unloading where it is not allowed, ascending under a container or at
+        flight level, and descending onto a container or at ground level.
+        Conflicts with other drones depend on their simultaneous actions, so
+        they are resolved in ``step`` and are not masked.
+        """
+        masks = np.ones((len(self.agents), len(Action)), dtype=bool)
+        for index, agent in enumerate(self.agents):
+            masks[index] = self._valid_actions(agent)
+        return masks
+
+    def _valid_actions(self, agent: Agent) -> np.ndarray:
+        valid = np.ones(len(Action), dtype=bool)
+        shelf_here = self.grid[_LAYER_SHELFS, agent.y, agent.x]
+
+        requested = agent.req_action
+        agent.req_action = Action.FORWARD
+        target_x, target_y = agent.req_location(self.grid_size)
+        agent.req_action = requested
+        if (target_x, target_y) == (agent.x, agent.y):
+            valid[Action.FORWARD.value] = False
+        elif agent.carrying_shelf and agent.z == 0:
+            target_shelf = self.grid[_LAYER_SHELFS, target_y, target_x]
+            carrier = self.grid[_LAYER_AGENTS, target_y, target_x]
+            carried_away = carrier and self.agents[carrier - 1].carrying_shelf
+            if target_shelf and not carried_away:
+                valid[Action.FORWARD.value] = False
+
+        if agent.z != 0:
+            valid[Action.TOGGLE_LOAD.value] = False
+        elif agent.carrying_shelf:
+            valid[Action.TOGGLE_LOAD.value] = not self._is_highway(agent.x, agent.y)
+        else:
+            valid[Action.TOGGLE_LOAD.value] = bool(shelf_here)
+
+        own_shelf = agent.carrying_shelf is not None and shelf_here == agent.carrying_shelf.id
+        valid[Action.ASCEND.value] = agent.z == 0 and (not shelf_here or own_shelf)
+        valid[Action.DESCEND.value] = agent.z == 1 and not shelf_here
+        return valid
 
     def _recalc_grid(self):
         self.grid[:] = 0

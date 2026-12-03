@@ -76,6 +76,11 @@ The default per-agent observation is local, covering a configurable square (3×3
 
 For a centralized global observation that includes altitude and both drones, use `CentralizedWarehouse` from `rware.utils.wrappers`. See [required_changes_to_env.md](required_changes_to_env.md) for the state format and an example.
 
+## Action Masks
+`info["action_mask"]` from `reset` and `step` holds a boolean mask of shape `(n_agents, 7)`; `env.unwrapped.get_action_masks()` returns the same array. An action is masked when the current state alone guarantees it has no effect: moving off the grid, entering a stationary container while loaded at ground level, loading or unloading where it is not allowed, ascending under a container or at flight level, and descending onto a container or at ground level. Conflicts between drones depend on their simultaneous actions and are not masked.
+
+`CentralizedWarehouse` exposes the matching mask over joint actions through `action_masks()` and `info["action_mask"]`; the per-drone mask is kept in `info["agent_action_mask"]`. A masked action that is taken anyway still pays its action cost, and a masked move also pays the blocked-move cost.
+
 ## Dynamics: Collisions
 At ground level, unloaded drones can move beneath containers; loaded drones must avoid stationary containers. Drones may share the same horizontal position at different heights, but not the same `(x, y, z)` cell. A two-drone position swap is blocked.
 

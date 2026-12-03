@@ -22,6 +22,11 @@ class CentralizedWarehouse(gym.Wrapper):
     episode limits are environment configuration. This wrapper requires two
     agents with discrete, message-free actions and supports the original 2D
     RWARE as well as the two-level version.
+
+    ``action_masks()`` and ``info["action_mask"]`` give the boolean mask over
+    joint actions, in the same order as the joint action index. A joint action
+    is valid when every agent's own action is valid; conflicts between agents
+    are resolved by the environment.
     """
 
     def __init__(self, env):
@@ -70,9 +75,23 @@ class CentralizedWarehouse(gym.Wrapper):
                        warehouse.deliveries_completed if getattr(warehouse, "target_deliveries", None) is not None else -1))
         return np.asarray(values, dtype=np.float32)
 
+    def action_masks(self) -> np.ndarray:
+        """Boolean mask over joint actions, in the same order as the action index."""
+        per_agent = self.env.unwrapped.get_action_masks()
+        joint = per_agent[0]
+        for mask in per_agent[1:]:
+            joint = np.logical_and.outer(joint, mask).ravel()
+        return joint
+
+    def _with_mask(self, info):
+        info = dict(info)
+        info["agent_action_mask"] = info.get("action_mask", self.env.unwrapped.get_action_masks())
+        info["action_mask"] = self.action_masks()
+        return info
+
     def reset(self, **kwargs):
         _, info = self.env.reset(**kwargs)
-        return self._global_observation(), info
+        return self._global_observation(), self._with_mask(info)
 
     def step(self, action):
         if not self.action_space.contains(action):
@@ -87,7 +106,7 @@ class CentralizedWarehouse(gym.Wrapper):
                 reward = float(rewards[0])
         else:
             reward = float(sum(rewards))
-        info = dict(info)
+        info = self._with_mask(info)
         info["agent_rewards"] = tuple(float(value) for value in rewards)
         return self._global_observation(), reward, terminated, truncated, info
 
