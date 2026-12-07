@@ -249,3 +249,4 @@ $RECYCLE.BIN/
 
 # Custom rules
 .venv/
+required_changes_to_env.md
