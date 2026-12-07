@@ -578,13 +578,13 @@ class Warehouse(gym.Env):
                     layer = np.zeros(self.grid_size, dtype=np.float32)
                     for ag in self.agents:
                         agent_direction = ag.dir.value + 1
-                        layer[ag.x, ag.y] = float(agent_direction)
+                        layer[ag.y, ag.x] = float(agent_direction)
                     # print("AGENT DIRECTIONS LAYER")
                 elif layer_type == ImageLayer.AGENT_LOAD:
                     layer = np.zeros(self.grid_size, dtype=np.float32)
                     for ag in self.agents:
                         if ag.carrying_shelf is not None:
-                            layer[ag.x, ag.y] = 1.0
+                            layer[ag.y, ag.x] = 1.0
                     # print("AGENT LOAD LAYER")
                 elif layer_type == ImageLayer.GOALS:
                     layer = np.zeros(self.grid_size, dtype=np.float32)
@@ -773,7 +773,52 @@ class Warehouse(gym.Env):
             return self._get_default_obs(agent)
 
     def _get_info(self):
-        return {}
+        return {"action_mask": self.get_action_masks()}
+
+    def get_action_masks(self) -> np.ndarray:
+        """Return a boolean mask of shape (n_agents, n_actions).
+
+        An action is marked invalid when the current state alone already
+        guarantees that it has no effect: moving off the grid, entering a
+        stationary container while loaded at ground level, loading or
+        unloading where it is not allowed, ascending under a container or at
+        flight level, and descending onto a container or at ground level.
+        Conflicts with other drones depend on their simultaneous actions, so
+        they are resolved in ``step`` and are not masked.
+        """
+        masks = np.ones((len(self.agents), len(Action)), dtype=bool)
+        for index, agent in enumerate(self.agents):
+            masks[index] = self._valid_actions(agent)
+        return masks
+
+    def _valid_actions(self, agent: Agent) -> np.ndarray:
+        valid = np.ones(len(Action), dtype=bool)
+        shelf_here = self.grid[_LAYER_SHELFS, agent.y, agent.x]
+
+        requested = agent.req_action
+        agent.req_action = Action.FORWARD
+        target_x, target_y = agent.req_location(self.grid_size)
+        agent.req_action = requested
+        if (target_x, target_y) == (agent.x, agent.y):
+            valid[Action.FORWARD.value] = False
+        elif agent.carrying_shelf and agent.z == 0:
+            target_shelf = self.grid[_LAYER_SHELFS, target_y, target_x]
+            carrier = self.grid[_LAYER_AGENTS, target_y, target_x]
+            carried_away = carrier and self.agents[carrier - 1].carrying_shelf
+            if target_shelf and not carried_away:
+                valid[Action.FORWARD.value] = False
+
+        if agent.z != 0:
+            valid[Action.TOGGLE_LOAD.value] = False
+        elif agent.carrying_shelf:
+            valid[Action.TOGGLE_LOAD.value] = not self._is_highway(agent.x, agent.y)
+        else:
+            valid[Action.TOGGLE_LOAD.value] = bool(shelf_here)
+
+        own_shelf = agent.carrying_shelf is not None and shelf_here == agent.carrying_shelf.id
+        valid[Action.ASCEND.value] = agent.z == 0 and (not shelf_here or own_shelf)
+        valid[Action.DESCEND.value] = agent.z == 1 and not shelf_here
+        return valid
 
     def _recalc_grid(self):
         self.grid[:] = 0
@@ -970,7 +1015,14 @@ class Warehouse(gym.Env):
             self.deliveries_completed += 1
             deliveries_this_step += 1
             # remove from queue and replace it
-            candidates = [s for s in self.shelfs if s not in self.request_queue]
+            # carried containers are excluded: a drone holding one on a goal would
+            # otherwise be paid for a delivery it never made
+            carried = {a.carrying_shelf for a in self.agents if a.carrying_shelf}
+            candidates = [s for s in self.shelfs
+                          if s not in self.request_queue and s not in carried]
+            if not candidates:
+                # tiny custom layouts: fall back to the previous candidate set
+                candidates = [s for s in self.shelfs if s not in self.request_queue]
             new_request = self.np_random.choice(candidates)
             self.request_queue[self.request_queue.index(shelf)] = new_request
             # also reward the agents
@@ -1074,12 +1126,12 @@ class Warehouse(gym.Env):
                     layer = np.zeros(self.grid_size, dtype=np.float32)
                     for ag in self.agents:
                         agent_direction = ag.dir.value + 1
-                        layer[ag.x, ag.y] = float(agent_direction)
+                        layer[ag.y, ag.x] = float(agent_direction)
                 elif layer_type == ImageLayer.AGENT_LOAD:
                     layer = np.zeros(self.grid_size, dtype=np.float32)
                     for ag in self.agents:
                         if ag.carrying_shelf is not None:
-                            layer[ag.x, ag.y] = 1.0
+                            layer[ag.y, ag.x] = 1.0
                 elif layer_type == ImageLayer.GOALS:
                     layer = np.zeros(self.grid_size, dtype=np.float32)
                     for goal_y, goal_x in self.goals:

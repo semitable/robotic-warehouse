@@ -74,7 +74,12 @@ The default per-agent observation is local, covering a configurable square (3×3
 - The location and rotation of other robots.
 - Shelves and whether they are currently in the request queue.
 
-For a centralized global observation that includes altitude and both drones, use `CentralizedWarehouse` from `rware.utils.wrappers`. See [required_changes_to_env.md](required_changes_to_env.md) for the state format and an example.
+For a centralized global observation that includes altitude and all drones, use `CentralizedWarehouse` from `rware.utils.wrappers`. It works for any number of drones; the joint action is the row-major index of the per-drone actions (`a0 * 7 + a1` for two drones), and `joint_to_agent_actions` / `agent_to_joint_action` convert between the two. The state format is described in the wrapper's docstring. Pass `include_layout=False` to leave the fixed highway and goal maps out of the state.
+
+## Action Masks
+`info["action_mask"]` from `reset` and `step` holds a boolean mask of shape `(n_agents, 7)`; `env.unwrapped.get_action_masks()` returns the same array. An action is masked when the current state alone guarantees it has no effect: moving off the grid, entering a stationary container while loaded at ground level, loading or unloading where it is not allowed, ascending under a container or at flight level, and descending onto a container or at ground level. Conflicts between drones depend on their simultaneous actions and are not masked.
+
+`CentralizedWarehouse` exposes the matching mask over joint actions through `action_masks()` and `info["action_mask"]`; the per-drone mask is kept in `info["agent_action_mask"]`. A masked action that is taken anyway still pays its action cost, and a masked move also pays the blocked-move cost.
 
 ## Dynamics: Collisions
 At ground level, unloaded drones can move beneath containers; loaded drones must avoid stationary containers. Drones may share the same horizontal position at different heights, but not the same `(x, y, z)` cell. A two-drone position swap is blocked.
@@ -86,7 +91,7 @@ Any collisions are resolved in a way that allows for maximum mobility. When two 
 ![](docs/img/collision1.gif)  |  ![](docs/img/collision2.gif)  |  ![](docs/img/collision3.gif)
 
 ## Rewards
-At any time, a set number of containers R is requested. A requested container delivered to a goal at ground level earns +10, and another container is sampled for the request queue. Action and blocked-move costs are listed in [Quick testing](#quick-testing). By default the reward is individual; global and two-stage reward modes are also available. In two-stage mode, +5 is awarded on delivery and +5 when the container is returned to storage, before action costs.
+At any time, a set number of containers R is requested. A requested container delivered to a goal at ground level earns +10, and another container is sampled for the request queue. A container that a drone is currently carrying is never sampled as a new request. Action and blocked-move costs are listed in [Quick testing](#quick-testing). By default the reward is individual; global and two-stage reward modes are also available. In two-stage mode, +5 is awarded on delivery and +5 when the container is returned to storage, before action costs.
 
 # Environment Parameters
 
