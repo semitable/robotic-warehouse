@@ -27,6 +27,9 @@ setup(
         "pyglet<2",
         "networkx",
     ],
-    extras_require={"test": ["pytest"]},
+    extras_require={
+        "test": ["pytest"],
+        "training": ["stable-baselines3>=2.3,<3", "tensorboard>=2.14,<3"],
+    },
     include_package_data=True,
 )

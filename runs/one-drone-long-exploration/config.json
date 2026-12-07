@@ -1,0 +1,19 @@
+{
+  "env_id": "rware-tiny-1ag-v2",
+  "request_queue_size": 2,
+  "target_deliveries": 3,
+  "max_steps": 500,
+  "seed": 42,
+  "total_timesteps": 1000000,
+  "exploration_fraction": 0.5,
+  "exploration_initial_eps": 1.0,
+  "exploration_final_eps": 0.05,
+  "eval_freq": 10000,
+  "eval_episodes": 5,
+  "eval_seed": 10042,
+  "reward_type": "INDIVIDUAL (summed for the team)",
+  "action_masking": false,
+  "algorithm": "Stable-Baselines3 vanilla DQN",
+  "stable_baselines3_version": "2.7.1",
+  "torch_version": "2.8.0"
+}

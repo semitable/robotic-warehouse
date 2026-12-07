@@ -214,6 +214,37 @@ env.close()
 ```
 
 
+# DQN training
+
+Install the optional training dependencies in the same virtual environment:
+
+```sh
+python -m pip install -e '.[training]'
+```
+
+Start a run (the output directory must not already exist):
+
+```sh
+python train.py train --output-dir runs/one-drone-dqn
+```
+
+View training progress in TensorBoard:
+
+```sh
+tensorboard --logdir runs/one-drone-dqn/tensorboard
+```
+
+Open the address printed by TensorBoard in a browser. To replay the saved policy:
+
+```sh
+python train.py evaluate runs/one-drone-dqn --episodes 1 --render
+```
+
+Use `--model best` to replay the best checkpoint and `--trace` to print every
+action. For options, run `python train.py train --help` or
+`python train.py evaluate --help`. See [EXPERIMENTS_DQN.md](EXPERIMENTS_DQN.md)
+for experiment settings and results.
+
 # Human Play
 
 We also provide a simple script that allows you to play the environment as a human. This is useful for debugging and understanding the environment dynamics. To play the environment, run the following command:

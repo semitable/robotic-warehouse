@@ -4,7 +4,7 @@ import gymnasium as gym
 import rware  # Registers the warehouse environments with Gymnasium.
 
 from rware.utils.wrappers import CentralizedWarehouse
-from train import select_action
+from rware.warehouse import Action
 
 
 def main():
@@ -15,7 +15,7 @@ def main():
         observation, _ = env.reset(seed=42)
 
         for step in range(1, 5):
-            action = select_action(observation)
+            action = Action.RIGHT.value * len(Action) + Action.NOOP.value
             observation, reward, terminated, truncated, info = env.step(action)
 
             heading = env.unwrapped.agents[0].dir.name
