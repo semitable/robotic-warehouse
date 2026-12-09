@@ -241,9 +241,10 @@ python train.py evaluate runs/one-drone-dqn --episodes 1 --render
 ```
 
 Use `--model best` to replay the best checkpoint and `--trace` to print every
-action. For options, run `python train.py train --help` or
-`python train.py evaluate --help`. See [EXPERIMENTS_DQN.md](EXPERIMENTS_DQN.md)
-for experiment settings and results.
+action. To capture actual training episodes, add `--record-every 5` when
+training. List them with `python train.py replay RUN_DIR` or play selected ones
+with `python train.py replay RUN_DIR --episodes 1 5 --render`.
+See [EXPERIMENTS_DQN.md](EXPERIMENTS_DQN.md) for experiment settings and results.
 
 # Human Play
 

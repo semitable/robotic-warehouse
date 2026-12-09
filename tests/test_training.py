@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
@@ -45,3 +46,33 @@ def test_training_and_saved_policy_evaluation(tmp_path):
     assert "Episode 2 (seed 100001)" in result.stdout
     assert "step=1 actions=(" in result.stdout
     assert "positions=" in result.stdout
+
+
+def test_recorded_training_episodes_replay_seeded_and_unseeded_resets(tmp_path, capsys):
+    from train import TrainingRecorder, make_env, replay
+    from rware.warehouse import Action
+
+    config = {"env_id": "rware-tiny-1ag-v2", "start_mode": "adjacent",
+              "target_deliveries": 1, "max_steps": 3, "request_queue_size": 1}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    path = tmp_path / "training_episodes.jsonl"
+    env = TrainingRecorder(make_env(config), path, record_every=10)
+    try:
+        for seed, actions in ((42, [Action.NOOP] * 3), (None, [Action.FORWARD]),
+                              (None, [Action.NOOP] * 3)):
+            env.reset(seed=seed)
+            for action in actions:
+                env.step(action.value)
+    finally:
+        env.close()
+
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [(r["episode"], r["start_step"], r["deliveries"]) for r in records] == [(1, 0, 0), (2, 3, 1)]
+
+    args = Namespace(run_dir=tmp_path, episodes=[2, 1], render=False, delay=0, trace=True)
+    replay(args)
+    output = capsys.readouterr().out
+    assert "Training episode 2 (starts at step 3)" in output
+    assert "step=1 actions=(FORWARD)" in output
+    assert "reward=9.95 deliveries=1" in output
+    assert "step=3 actions=(NOOP)" in output

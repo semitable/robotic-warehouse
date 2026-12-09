@@ -1,4 +1,4 @@
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from enum import Enum
 from typing import List, Tuple, Optional, Dict
 
@@ -57,6 +57,10 @@ class Direction(Enum):
     DOWN = 1
     LEFT = 2
     RIGHT = 3
+
+
+_CLOCKWISE_DIRECTIONS = (Direction.UP, Direction.RIGHT, Direction.DOWN, Direction.LEFT)
+_DIRECTION_OFFSETS = ((0, -1), (1, 0), (0, 1), (-1, 0))
 
 
 class RewardType(Enum):
@@ -133,11 +137,10 @@ class Agent(Entity):
         )
 
     def req_direction(self) -> Direction:
-        wraplist = [Direction.UP, Direction.RIGHT, Direction.DOWN, Direction.LEFT]
         if self.req_action == Action.RIGHT:
-            return wraplist[(wraplist.index(self.dir) + 1) % len(wraplist)]
+            return _CLOCKWISE_DIRECTIONS[(_CLOCKWISE_DIRECTIONS.index(self.dir) + 1) % 4]
         elif self.req_action == Action.LEFT:
-            return wraplist[(wraplist.index(self.dir) - 1) % len(wraplist)]
+            return _CLOCKWISE_DIRECTIONS[(_CLOCKWISE_DIRECTIONS.index(self.dir) - 1) % 4]
         else:
             return self.dir
 
@@ -185,6 +188,10 @@ class Warehouse(gym.Env):
         normalised_coordinates: bool = False,
         render_mode: str = "human",
         target_deliveries: Optional[int] = None,
+        easy_start: bool = False,
+        adjacent_start: bool = False,
+        straight_start_steps: Optional[int] = None,
+        across_corridor_start: bool = False,
     ):
         """The robotic warehouse environment
 
@@ -250,6 +257,13 @@ class Warehouse(gym.Env):
         :type normalised_coordinates: bool
         :param target_deliveries: Number of deliveries needed to complete the task;
             None leaves the delivery objective open-ended.
+        :param easy_start: Start one drone at the requested shelf's storage
+            cell, already carrying it three to six ground actions from a goal.
+        :param adjacent_start: Start one loaded drone next to and facing a goal.
+        :param straight_start_steps: Start one loaded drone this many forward
+            moves from a goal, facing it on a clear aisle.
+        :param across_corridor_start: Start one loaded drone across the aisle
+            from the requested shelf, facing its former storage cell.
         """
 
         self.goals: List[Tuple[int, int]] = []
@@ -258,6 +272,36 @@ class Warehouse(gym.Env):
             self._make_layout_from_params(shelf_columns, shelf_rows, column_height)
         else:
             self._make_layout_from_str(layout)
+
+        if adjacent_start:
+            if straight_start_steps is not None:
+                raise ValueError("Choose either adjacent_start or straight_start_steps")
+            straight_start_steps = 1
+        if straight_start_steps is not None and (type(straight_start_steps) is not int
+                                                 or straight_start_steps < 1):
+            raise ValueError("straight_start_steps must be a positive integer")
+        straight_start = straight_start_steps is not None
+        self._relocate_requested_shelf = straight_start or across_corridor_start
+        self._corridor_shelf_cells = {}
+        self._delivery_starts = []
+        if sum((easy_start, straight_start, across_corridor_start)) > 1:
+            raise ValueError("Choose only one loaded start mode")
+        if easy_start or self._relocate_requested_shelf:
+            if n_agents != 1 or request_queue_size < 1:
+                raise ValueError("Delivery starts require one drone and at least one request")
+            if across_corridor_start:
+                self._corridor_shelf_cells = self._find_across_corridor_starts()
+                self._delivery_starts = list(self._corridor_shelf_cells)
+                if not self._delivery_starts:
+                    raise ValueError("Across-corridor starts need a clear aisle opposite a shelf near a goal")
+            elif easy_start:
+                self._delivery_starts = self._find_easy_starts()
+                if not self._delivery_starts:
+                    raise ValueError("easy_start requires a shelf 3–6 ground actions from a goal")
+            else:
+                self._delivery_starts = self._find_straight_starts(straight_start_steps)
+                if not self._delivery_starts or not (self.highways == 0).any():
+                    raise ValueError("A straight start requires a shelf and a clear aisle to a goal")
 
         self.n_agents = n_agents
         self.msg_bits = msg_bits
@@ -832,6 +876,64 @@ class Warehouse(gym.Env):
             self.agent_grid[a.z, a.y, a.x] = a.id
         self.grid[_LAYER_AGENTS] = self.agent_grid[0]
 
+    def _find_straight_starts(self, steps):
+        """Find aisle cells exactly `steps` forward moves from their first goal."""
+        height, width = self.grid_size
+        starts = []
+        for goal_x, goal_y in self.goals:
+            for heading, (dx, dy) in zip(_CLOCKWISE_DIRECTIONS, _DIRECTION_OFFSETS):
+                x, y = goal_x, goal_y
+                for _ in range(steps):
+                    x, y = x - dx, y - dy
+                    if (not (0 <= x < width and 0 <= y < height)
+                            or not self._is_highway(x, y) or (x, y) in self.goals):
+                        break
+                else:
+                    starts.append((x, y, heading))
+        return starts
+
+    def _find_across_corridor_starts(self):
+        """Pair each loaded pose with its original shelf cell across the aisle."""
+        _, width = self.grid_size
+        starts = {}
+        for x, y, goal_heading in self._find_straight_starts(2):
+            if goal_heading not in (Direction.UP, Direction.DOWN):
+                continue
+            for dx, heading in ((-1, Direction.LEFT), (1, Direction.RIGHT)):
+                shelf_x = x + 2 * dx
+                if (0 <= shelf_x < width and self._is_highway(x + dx, y)
+                        and (x + dx, y) not in self.goals and not self._is_highway(shelf_x, y)):
+                    starts[x, y, heading] = (shelf_x, y)
+        return starts
+
+    def _find_easy_starts(self):
+        """Find storage poses 3–6 ground actions from the nearest goal."""
+        distances = {(x, y, heading): 0 for x, y in self.goals for heading in range(4)}
+        queue = deque(distances)
+        height, width = self.grid_size
+        starts = []
+        while queue:
+            x, y, heading = pose = queue.popleft()
+            distance = distances[pose]
+            if 3 <= distance <= 6 and not self._is_highway(x, y):
+                starts.append((x, y, _CLOCKWISE_DIRECTIONS[heading]))
+            if distance == 6:
+                continue
+
+            # Search backwards from each goal. A loaded drone can turn on its
+            # own shelf but can only move forward into an empty aisle cell.
+            previous_poses = [(x, y, (heading - 1) % 4), (x, y, (heading + 1) % 4)]
+            if self._is_highway(x, y):
+                dx, dy = _DIRECTION_OFFSETS[heading]
+                px, py = x - dx, y - dy
+                if 0 <= px < width and 0 <= py < height:
+                    previous_poses.append((px, py, heading))
+            for previous in previous_poses:
+                if previous not in distances:
+                    distances[previous] = distance + 1
+                    queue.append(previous)
+        return starts
+
     def reset(self, seed=None, options=None):
         if seed is not None:
             # setting seed
@@ -870,14 +972,34 @@ class Warehouse(gym.Env):
             for y, x, dir_ in zip(*agent_locs, agent_dirs)
         ]
 
-        self._recalc_grid()
-
-        self.request_queue = list(
-            self.np_random.choice(
-                self.shelfs, size=self.request_queue_size, replace=False
+        if self._delivery_starts:
+            agent = self.agents[0]
+            agent.x, agent.y, agent.dir = self._delivery_starts[
+                self.np_random.integers(len(self._delivery_starts))
+            ]
+            if self._corridor_shelf_cells:
+                shelf_cell = self._corridor_shelf_cells[agent.x, agent.y, agent.dir]
+                first = next(s for s in self.shelfs if (s.x, s.y) == shelf_cell)
+            elif self._relocate_requested_shelf:
+                first = self.np_random.choice(self.shelfs)
+            else:
+                first = next(s for s in self.shelfs if (s.x, s.y) == (agent.x, agent.y))
+            first.x, first.y = agent.x, agent.y
+            agent.carrying_shelf = first
+            self.request_queue = [first]
+            if self.request_queue_size > 1:
+                others = [s for s in self.shelfs if s is not first]
+                self.request_queue.extend(self.np_random.choice(
+                    others, size=self.request_queue_size - 1, replace=False
+                ))
+        else:
+            self.request_queue = list(
+                self.np_random.choice(
+                    self.shelfs, size=self.request_queue_size, replace=False
+                )
             )
-        )
 
+        self._recalc_grid()
         return tuple([self._make_obs(agent) for agent in self.agents]), self._get_info()
 
     def step(

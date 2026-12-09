@@ -3,6 +3,7 @@
 import argparse
 import json
 import time
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
@@ -36,7 +37,45 @@ class EpisodeStatistics(gym.Wrapper):
         return observation, reward, terminated, truncated, info
 
 
+class TrainingRecorder(gym.Wrapper):
+    """Save selected training episodes as their reset state and actions."""
+
+    def __init__(self, env, path, record_every):
+        super().__init__(env)
+        self.path = path
+        self.record_every = record_every
+        self.episode = 0
+        self.total_steps = 0
+        self.saved_delivery = False
+
+    def reset(self, *, seed=None, options=None):
+        self.seed = seed
+        self.rng_state = self.unwrapped.np_random.bit_generator.state if seed is None else None
+        self.start_step = self.total_steps
+        self.actions = []
+        observation, info = self.env.reset(seed=seed, options=options)
+        self.episode += 1
+        return observation, info
+
+    def step(self, action):
+        observation, reward, terminated, truncated, info = self.env.step(action)
+        self.actions.append(int(action))
+        self.total_steps += 1
+        if terminated or truncated:
+            deliveries = info["deliveries"]
+            first_delivery = deliveries > 0 and not self.saved_delivery
+            if self.episode == 1 or self.episode % self.record_every == 0 or first_delivery:
+                record = {"episode": self.episode, "start_step": self.start_step,
+                          "seed": self.seed, "rng_state": self.rng_state,
+                          "actions": self.actions, "deliveries": deliveries}
+                with self.path.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(record) + "\n")
+                self.saved_delivery |= deliveries > 0
+        return observation, reward, terminated, truncated, info
+
+
 def make_env(config, render_mode=None):
+    start_mode = config.get("start_mode", "random")
     env = gym.make(
         config["env_id"],
         target_deliveries=config["target_deliveries"],
@@ -44,6 +83,9 @@ def make_env(config, render_mode=None):
         max_inactivity_steps=None,
         reward_type=RewardType.INDIVIDUAL,
         request_queue_size=config.get("request_queue_size", 2),
+        easy_start=start_mode == "easy",
+        straight_start_steps={"adjacent": 1, "two-step": 2}.get(start_mode),
+        across_corridor_start=start_mode == "across-corridor",
         render_mode=render_mode,
         disable_env_checker=True,
     )
@@ -51,15 +93,27 @@ def make_env(config, render_mode=None):
 
 
 def run_episode(model, env, seed, render=False, delay=0.1, log_every=0):
+    def greedy_action(observation):
+        # Deliberately ignore action masks: this is a vanilla DQN baseline.
+        action, _ = model.predict(observation, deterministic=True)
+        return action
+
+    return play_episode(env, seed, greedy_action, render, delay, log_every)
+
+
+def play_episode(env, seed, select_action, render, delay, log_every):
     observation, _ = env.reset(seed=seed)
     total_reward = 0.0
     steps = 0
+    if log_every:
+        poses = [(int(a.x), int(a.y), int(a.z), a.dir.name) for a in env.unwrapped.agents]
+        print(f"  step=0 starts={poses} goals={env.unwrapped.goals}", flush=True)
     if render:
         env.render()
+        time.sleep(delay)
     while True:
-        # Deliberately ignore action masks: this is a vanilla DQN baseline.
-        action, _ = model.predict(observation, deterministic=True)
-        observation, reward, terminated, truncated, info = env.step(int(action))
+        action = int(select_action(observation))
+        observation, reward, terminated, truncated, info = env.step(action)
         total_reward += reward
         steps += 1
         if log_every and (steps == 1 or steps % log_every == 0 or terminated or truncated):
@@ -85,9 +139,9 @@ def run_episode(model, env, seed, render=False, delay=0.1, log_every=0):
 class TrainingMetrics(BaseCallback):
     """Log episode totals and periodically evaluate on separate fixed seeds."""
 
-    def __init__(self, eval_env, eval_freq, eval_episodes, eval_seed, output_dir):
+    def __init__(self, eval_envs, eval_freq, eval_episodes, eval_seed, output_dir):
         super().__init__()
-        self.eval_env = eval_env
+        self.eval_envs = eval_envs
         self.eval_freq = eval_freq
         self.eval_episodes = eval_episodes
         self.eval_seed = eval_seed
@@ -102,18 +156,18 @@ class TrainingMetrics(BaseCallback):
                 self.logger.record_mean("warehouse/success", float(info["success"]))
 
         if self.n_calls % self.eval_freq == 0:
-            results = [run_episode(self.model, self.eval_env, self.eval_seed + i)
-                       for i in range(self.eval_episodes)]
-            for key in ("reward", "length", "deliveries", "blocked_moves", "success"):
-                self.logger.record(f"evaluation/{key}", np.mean([r[key] for r in results]))
-            mean_reward = float(np.mean([r["reward"] for r in results]))
-            print(f"Evaluation at {self.num_timesteps} steps: "
-                  f"reward={mean_reward:.2f}, "
-                  f"deliveries={np.mean([r['deliveries'] for r in results]):.2f}, "
-                  f"success={np.mean([r['success'] for r in results]):.0%}")
-            if mean_reward > self.best_reward:
-                self.best_reward = mean_reward
-                self.model.save(self.output_dir / "best_model")
+            for prefix, env in self.eval_envs.items():
+                results = [run_episode(self.model, env, self.eval_seed + i)
+                           for i in range(self.eval_episodes)]
+                means = {key: float(np.mean([r[key] for r in results])) for key in results[0]}
+                for key, value in means.items():
+                    self.logger.record(f"{prefix}/{key}", value)
+                print(f"{prefix} at {self.num_timesteps} steps: "
+                      f"reward={means['reward']:.2f}, "
+                      f"deliveries={means['deliveries']:.2f}, success={means['success']:.0%}")
+                if prefix == "evaluation" and means["reward"] > self.best_reward:
+                    self.best_reward = means["reward"]
+                    self.model.save(self.output_dir / "best_model")
             self.logger.dump(self.num_timesteps)
         return True
 
@@ -135,35 +189,60 @@ def exploration_fraction(value):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    start_modes = ("random", "easy", "adjacent", "two-step", "across-corridor")
     train = sub.add_parser("train", help="train a new DQN")
     train.add_argument("--total-timesteps", type=positive_int, default=200_000)
     train.add_argument("--exploration-fraction", type=exploration_fraction, default=0.1,
                        help="fraction of training over which exploration decreases (default: 0.1)")
     train.add_argument("--drones", type=int, choices=(1, 2, 3), default=1,
                        help="number of drones (default: 1)")
-    train.add_argument("--target-deliveries", type=positive_int, default=3, help="K")
+    train.add_argument("--start-mode", choices=start_modes, default="random",
+                       help="across-corridor starts loaded on the aisle opposite the requested shelf")
+    train.add_argument("--target-deliveries", type=positive_int,
+                       help="deliveries to end an episode (defaults to 3 for random, 1 for loaded starts)")
     train.add_argument("--max-steps", type=positive_int, default=500, help="N")
     train.add_argument("--seed", type=int, default=42)
     train.add_argument("--eval-freq", type=positive_int, default=10_000)
     train.add_argument("--eval-episodes", type=positive_int, default=5)
+    train.add_argument("--record-every", type=positive_int,
+                       help="record the first episode, first episode with a delivery, and every Nth episode")
     train.add_argument("--output-dir", type=Path, default=None)
     evaluate = sub.add_parser("evaluate", help="run a saved model")
     evaluate.add_argument("run_dir", type=Path, help="directory created by the train command")
     evaluate.add_argument("--model", choices=("best", "final"), default="final")
+    evaluate.add_argument("--start-mode", choices=start_modes,
+                          help="override the start mode saved in the run configuration")
     evaluate.add_argument("--episodes", type=positive_int, default=5)
     evaluate.add_argument("--seed", type=int, default=100_000)
-    evaluate.add_argument("--render", action="store_true", help="open the warehouse viewer")
-    evaluate.add_argument("--delay", type=float, default=0.1, help="seconds between rendered steps")
-    evaluate.add_argument("--trace", action="store_true", help="print every action instead of every 25 steps")
-    return parser.parse_args()
+    replay = sub.add_parser("replay", help="list or play recorded training episodes")
+    replay.add_argument("run_dir", type=Path, help="directory created with train --record-every")
+    replay.add_argument("--episodes", type=positive_int, nargs="+",
+                        help="training episode numbers to play (omit to list available episodes)")
+    for playback in (evaluate, replay):
+        playback.add_argument("--render", action="store_true", help="open the warehouse viewer")
+        playback.add_argument("--delay", type=float, default=0.1,
+                              help="seconds to display the initial state and each step")
+        playback.add_argument("--trace", action="store_true", help="print every action instead of every 25 steps")
+    args = parser.parse_args()
+    if args.command in ("evaluate", "replay") and not 0 <= args.delay < float("inf"):
+        sub.choices[args.command].error("--delay must be a finite, non-negative number")
+    if args.command == "train":
+        loaded_start = args.start_mode != "random"
+        if args.target_deliveries is None:
+            args.target_deliveries = 1 if loaded_start else 3
+        if loaded_start and (args.drones != 1 or args.target_deliveries != 1):
+            train.error(f"--start-mode {args.start_mode} requires --drones 1 and --target-deliveries 1")
+    return args
 
 
 def train(args):
     output_dir = args.output_dir or Path("runs") / datetime.now().strftime("dqn-%Y%m%d-%H%M%S")
     output_dir.mkdir(parents=True, exist_ok=False)
+    loaded_start = args.start_mode != "random"
     config = {
         "env_id": f"rware-tiny-{args.drones}ag-v2",
-        "request_queue_size": 2,
+        "start_mode": args.start_mode,
+        "request_queue_size": 1 if loaded_start else 2,
         "target_deliveries": args.target_deliveries,
         "max_steps": args.max_steps,
         "seed": args.seed,
@@ -173,7 +252,9 @@ def train(args):
         "exploration_final_eps": 0.05,
         "eval_freq": args.eval_freq,
         "eval_episodes": args.eval_episodes,
+        "record_every": args.record_every,
         "eval_seed": args.seed + 10_000,
+        "eval_start_modes": [args.start_mode, "random"] if loaded_start else ["random"],
         "reward_type": "INDIVIDUAL (summed for the team)",
         "action_masking": False,
         "algorithm": "Stable-Baselines3 vanilla DQN",
@@ -181,29 +262,34 @@ def train(args):
         "torch_version": torch.__version__,
     }
     (output_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    env = make_env(config)
-    eval_env = make_env(config)
-    try:
+    with ExitStack() as envs:
+        env = make_env(config)
+        envs.callback(env.close)
+        if args.record_every is not None:
+            env = TrainingRecorder(env, output_dir / "training_episodes.jsonl", args.record_every)
+        eval_envs = {}
+        for mode in config["eval_start_modes"]:
+            prefix = "evaluation" if mode == args.start_mode else f"evaluation_{mode}"
+            eval_env = make_env({**config, "start_mode": mode})
+            envs.callback(eval_env.close)
+            eval_envs[prefix] = eval_env
         model = DQN("MlpPolicy", env, seed=args.seed, verbose=1,
                     tensorboard_log=str(output_dir / "tensorboard"),
                     exploration_fraction=config["exploration_fraction"],
                     exploration_initial_eps=config["exploration_initial_eps"],
                     exploration_final_eps=config["exploration_final_eps"])
-        callback = TrainingMetrics(eval_env, args.eval_freq, args.eval_episodes,
+        callback = TrainingMetrics(eval_envs, args.eval_freq, args.eval_episodes,
                                    config["eval_seed"], output_dir)
         print(f"Saving run to {output_dir}")
         model.learn(total_timesteps=args.total_timesteps, callback=callback)
         model.save(output_dir / "final_model")
         print(f"Saved final model to {output_dir / 'final_model.zip'}")
-    finally:
-        env.close()
-        eval_env.close()
 
 
 def evaluate(args):
-    if args.delay < 0:
-        raise ValueError("--delay must be non-negative")
     config = json.loads((args.run_dir / "config.json").read_text(encoding="utf-8"))
+    if args.start_mode is not None:
+        config["start_mode"] = args.start_mode
     model = DQN.load(args.run_dir / f"{args.model}_model.zip")
     env = make_env(config, render_mode="human" if args.render else None)
     try:
@@ -216,6 +302,44 @@ def evaluate(args):
         env.close()
 
 
+def replay(args):
+    path = args.run_dir / "training_episodes.jsonl"
+    if not path.is_file():
+        raise SystemExit(f"No completed training episodes recorded in {args.run_dir}. "
+                         "Use train --record-every to capture episodes for replay.")
+    with path.open(encoding="utf-8") as stream:
+        records = {r["episode"]: r for r in map(json.loads, stream)}
+    if args.episodes is None:
+        for number, record in records.items():
+            print(f"Episode {number}: starts at training step {record['start_step']}, "
+                  f"length={len(record['actions'])}, deliveries={record['deliveries']}")
+        return
+    missing = [number for number in args.episodes if number not in records]
+    if missing:
+        raise SystemExit(f"Episodes not recorded: {missing}. Omit --episodes to list recordings.")
+
+    config = json.loads((args.run_dir / "config.json").read_text(encoding="utf-8"))
+    env = make_env(config, render_mode="human" if args.render else None)
+    try:
+        for number in args.episodes:
+            record = records[number]
+            if record["seed"] is None:
+                env.unwrapped.np_random.bit_generator.state = record["rng_state"]
+            actions = iter(record["actions"])
+            print(f"Training episode {number} (starts at step {record['start_step']})", flush=True)
+            try:
+                result = play_episode(env, record["seed"], lambda _: next(actions),
+                                      args.render, args.delay, 1 if args.trace else 25)
+            except StopIteration:
+                raise SystemExit(f"Replay diverged from the recording in episode {number}.") from None
+            if (result["length"] != len(record["actions"])
+                    or result["deliveries"] != record["deliveries"]):
+                raise SystemExit(f"Replay diverged from the recording in episode {number}.")
+            print(f"Training episode {number}: {result}", flush=True)
+    finally:
+        env.close()
+
+
 if __name__ == "__main__":
     args = parse_args()
-    train(args) if args.command == "train" else evaluate(args)
+    {"train": train, "evaluate": evaluate, "replay": replay}[args.command](args)
