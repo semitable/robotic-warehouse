@@ -14,6 +14,7 @@ def make_run_env(config, render_mode=None):
         max_inactivity_steps=None,
         reward_type=RewardType.INDIVIDUAL,
         request_queue_size=config.get("request_queue_size", 2),
+        request_pool=config.get("request_pool"),
         layout=config.get("layout"),
         action_mode=config.get("action_mode", "rotation"),
         action_cost_mode=config.get("action_cost_mode", "standard"),

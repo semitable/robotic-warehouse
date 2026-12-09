@@ -3,6 +3,8 @@ import math
 import gymnasium as gym
 import numpy as np
 
+from rware.warehouse import _LAYER_SHELFS
+
 
 class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
     """Expose the full warehouse state and one joint action for all agents.
@@ -18,7 +20,10 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
       corresponding limit or delivery target is off);
     - optionally, per agent: normalized x/y offset to the nearest requested
       shelf and a flag for carrying a requested shelf. An agent carrying a
-      requested shelf sees zero offset. These fields precede the optional mask.
+      requested shelf sees zero offset;
+    - optionally, per agent: normalized x/y offset to the current task target
+      and flags for pickup, delivery, and putting a box away. The optional
+      action mask comes last.
 
     The joint action is the row-major index of the per-agent actions, so for
     two agents with seven actions each it is ``a0 * 7 + a1``.
@@ -33,10 +38,11 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
     """
 
     def __init__(self, env, include_layout: bool = True, include_action_mask: bool = False,
-                 include_request_features: bool = False):
+                 include_request_features: bool = False, include_task_target_features: bool = False):
         gym.utils.RecordConstructorArgs.__init__(
             self, include_layout=include_layout, include_action_mask=include_action_mask,
             include_request_features=include_request_features,
+            include_task_target_features=include_task_target_features,
         )
         gym.Wrapper.__init__(self, env)
         warehouse = env.unwrapped
@@ -51,6 +57,9 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
         self.include_layout = include_layout
         self.include_action_mask = include_action_mask
         self.include_request_features = include_request_features
+        self.include_task_target_features = include_task_target_features
+        if include_task_target_features:
+            self._storage_cells = [(x, y) for y, x in np.argwhere(warehouse.highways == 0)]
         self._action_counts = tuple(int(space.n) for space in spaces.spaces)
         self.action_space = gym.spaces.Discrete(math.prod(self._action_counts))
         self.reward_range = tuple(bound * warehouse.n_agents for bound in warehouse.reward_range)
@@ -60,6 +69,8 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
         observation_size = layout_size + 6 * warehouse.n_agents + 4 * self._shelf_count + 3
         if include_request_features:
             observation_size += 3 * warehouse.n_agents
+        if include_task_target_features:
+            observation_size += 5 * warehouse.n_agents
         high = max(
             *warehouse.grid_size,
             self._shelf_count,
@@ -121,7 +132,30 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
                     dx = (requested.x - agent.x) / max(1, width - 1) if requested else 0.0
                     dy = (requested.y - agent.y) / max(1, height - 1) if requested else 0.0
                     values.extend((dx, dy, 0.0))
+        if self.include_task_target_features:
+            for agent in agents:
+                values.extend(self._task_target_features(warehouse, agent, requests))
         return np.asarray(values, dtype=np.float32)
+
+    def _task_target_features(self, warehouse, agent, requests):
+        shelf = agent.carrying_shelf
+        if shelf is None:
+            targets = [(s.x, s.y) for s in warehouse.request_queue]
+            phase = (1.0, 0.0, 0.0)
+        elif shelf.id in requests:
+            targets = warehouse.goals
+            phase = (0.0, 1.0, 0.0)
+        else:
+            # A box already on this drone does not block its own unloading cell.
+            targets = [(x, y) for x, y in self._storage_cells
+                       if warehouse.grid[_LAYER_SHELFS, y, x] in (0, shelf.id)]
+            phase = (0.0, 0.0, 1.0)
+
+        x, y = min(targets, key=lambda xy: (
+            abs(xy[0] - agent.x) + abs(xy[1] - agent.y), xy[1], xy[0]
+        ), default=(agent.x, agent.y))
+        height, width = warehouse.grid_size
+        return ((x - agent.x) / max(1, width - 1), (y - agent.y) / max(1, height - 1), *phase)
 
     def action_masks(self) -> np.ndarray:
         """Boolean mask over joint actions, in the same order as the action index."""

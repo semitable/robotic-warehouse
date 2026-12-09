@@ -20,6 +20,11 @@ from rware.utils.wrappers import CentralizedWarehouse
 
 
 DEMO_LAYOUT = "X.X\n...\n.g."
+DEMO_LAYOUTS = {
+    "demo": DEMO_LAYOUT,
+    "demo-5x5": ".....\n.X.X.\n.....\n.....\n..g..",
+    "barrier": "X.X\n...\nXXX\n...\n.g.",
+}
 
 
 class EpisodeStatistics(gym.Wrapper):
@@ -81,6 +86,7 @@ def make_env(config, render_mode=None):
     return EpisodeStatistics(CentralizedWarehouse(
         make_run_env(config, render_mode), include_action_mask=config.get("action_masking", False),
         include_request_features=config.get("request_features", False),
+        include_task_target_features=config.get("task_target_features", False),
     ))
 
 
@@ -190,8 +196,10 @@ def parse_args():
                        help="fraction of training over which exploration decreases (default: 0.1)")
     train.add_argument("--drones", type=int, choices=(1, 2, 3), default=1,
                        help="number of drones (default: 1)")
-    train.add_argument("--layout", choices=("tiny", "demo"), default="tiny",
-                       help="demo uses a 3x3 warehouse with two boxes and one active request")
+    train.add_argument("--layout", choices=("tiny", *DEMO_LAYOUTS), default="tiny",
+                       help="custom layouts use one active request")
+    train.add_argument("--request-pool", type=positive_int, nargs="+",
+                       help="limit requests to these box IDs on random starts")
     train.add_argument("--action-mode", choices=("rotation", "compass"), default="rotation",
                        help="compass uses direct north, south, west and east moves")
     train.add_argument("--action-cost-mode", choices=("standard", "uniform"), default="standard",
@@ -200,6 +208,8 @@ def parse_args():
                        help="mask invalid actions in DQN and disable the extra invalid-action penalty")
     train.add_argument("--request-features", action="store_true",
                        help="include the offset to the requested box and whether the drone carries it")
+    train.add_argument("--task-target-features", action="store_true",
+                       help="include the direction and phase for pickup, delivery, or unloading")
     train.add_argument("--start-mode", choices=start_modes, default="random",
                        help="across-corridor starts loaded on the aisle opposite the requested shelf")
     train.add_argument("--target-deliveries", type=positive_int,
@@ -234,10 +244,12 @@ def parse_args():
         sub.choices[args.command].error("--delay must be a finite, non-negative number")
     if args.command == "train":
         loaded_start = args.start_mode != "random"
-        if args.layout == "demo" and args.start_mode == "across-corridor":
-            train.error("--layout demo has no aisle opposite a storage cell for across-corridor starts")
+        if args.layout in DEMO_LAYOUTS and args.start_mode == "across-corridor":
+            train.error(f"--layout {args.layout} has no suitable across-corridor starts")
+        if loaded_start and args.request_pool is not None:
+            train.error("--request-pool requires --start-mode random")
         if args.target_deliveries is None:
-            args.target_deliveries = 1 if loaded_start or args.layout == "demo" else 3
+            args.target_deliveries = 1 if loaded_start or args.layout in DEMO_LAYOUTS else 3
         if loaded_start and (args.drones != 1 or args.target_deliveries != 1):
             train.error(f"--start-mode {args.start_mode} requires --drones 1 and --target-deliveries 1")
     return args
@@ -247,15 +259,16 @@ def train(args):
     output_dir = args.output_dir or Path("runs") / datetime.now().strftime("dqn-%Y%m%d-%H%M%S")
     output_dir.mkdir(parents=True, exist_ok=False)
     loaded_start = args.start_mode != "random"
-    demo_layout = args.layout == "demo"
+    demo_layout = DEMO_LAYOUTS.get(args.layout)
     config = {
         "env_id": f"rware-tiny-{args.drones}ag-v2",
         "layout_name": args.layout,
-        "layout": DEMO_LAYOUT if demo_layout else None,
+        "layout": demo_layout,
         "action_mode": args.action_mode,
         "action_cost_mode": args.action_cost_mode,
         "start_mode": args.start_mode,
         "request_queue_size": 1 if loaded_start or demo_layout else 2,
+        "request_pool": args.request_pool,
         "target_deliveries": args.target_deliveries,
         "max_steps": args.max_steps,
         "seed": args.seed,
@@ -271,6 +284,7 @@ def train(args):
         "reward_type": "INDIVIDUAL (summed for the team)",
         "action_masking": args.action_masking,
         "request_features": args.request_features,
+        "task_target_features": args.task_target_features,
         "penalize_invalid_actions": not args.action_masking,
         "algorithm": "Stable-Baselines3 masked DQN" if args.action_masking else "Stable-Baselines3 vanilla DQN",
         "stable_baselines3_version": stable_baselines3.__version__,

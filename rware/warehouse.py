@@ -1,6 +1,6 @@
 from collections import OrderedDict, deque
 from enum import Enum
-from typing import List, Tuple, Optional, Dict
+from typing import List, Tuple, Optional, Dict, Sequence
 
 import gymnasium as gym
 from gymnasium.utils import seeding
@@ -207,6 +207,7 @@ class Warehouse(gym.Env):
         action_mode: str = "rotation",
         action_cost_mode: str = "standard",
         penalize_invalid_actions: bool = True,
+        request_pool: Optional[Sequence[int]] = None,
     ):
         """The robotic warehouse environment
 
@@ -283,6 +284,7 @@ class Warehouse(gym.Env):
         :param action_cost_mode: Uniform costs charge each action 0.01, plus
             0.20 for a blocked movement or an invalid load/unload attempt.
         :param penalize_invalid_actions: Charge the extra penalty for rejected actions.
+        :param request_pool: Box IDs eligible for requests on random starts.
         """
 
         self.goals: List[Tuple[int, int]] = []
@@ -361,6 +363,18 @@ class Warehouse(gym.Env):
         self.action_space = gym.spaces.Tuple(tuple(n_agents * [sa_action_space]))
 
         self.request_queue_size = request_queue_size
+        self.request_pool = tuple(request_pool) if request_pool is not None else None
+        if self.request_pool is not None:
+            if self._delivery_starts:
+                raise ValueError("A restricted request pool requires random starts")
+            shelf_count = np.count_nonzero(self.highways == 0)
+            if any(isinstance(box_id, bool) or not isinstance(box_id, (int, np.integer))
+                   or not 1 <= box_id <= shelf_count for box_id in self.request_pool):
+                raise ValueError(f"Request pool box IDs must be between 1 and {shelf_count}")
+            if len(set(self.request_pool)) != len(self.request_pool):
+                raise ValueError("Request pool box IDs must be distinct")
+            if len(self.request_pool) <= request_queue_size:
+                raise ValueError("The request pool must have more boxes than the active request queue")
         self.request_queue = []
 
         self.agents: List[Agent] = []
@@ -990,6 +1004,8 @@ class Warehouse(gym.Env):
             )
             if not self._is_highway(x, y)
         ]
+        self._requestable_shelves = (self.shelfs if self.request_pool is None
+                                     else [self.shelfs[box_id - 1] for box_id in self.request_pool])
 
         # spawn agents at random locations
         agent_locs = self.np_random.choice(
@@ -1028,13 +1044,15 @@ class Warehouse(gym.Env):
         else:
             self.request_queue = list(
                 self.np_random.choice(
-                    self.shelfs, size=self.request_queue_size, replace=False
+                    self._requestable_shelves, size=self.request_queue_size, replace=False
                 )
             )
             if requested_box_id is not None:
                 if (isinstance(requested_box_id, bool) or not isinstance(requested_box_id, (int, np.integer))
                         or not 1 <= requested_box_id <= len(self.shelfs)):
                     raise ValueError(f"Requested box ID must be between 1 and {len(self.shelfs)}")
+                if self.request_pool is not None and requested_box_id not in self.request_pool:
+                    raise ValueError(f"Box {requested_box_id} is outside the request pool")
                 self.request_queue = [self.shelfs[requested_box_id - 1]]
 
         self._recalc_grid()
@@ -1179,11 +1197,11 @@ class Warehouse(gym.Env):
             # carried containers are excluded: a drone holding one on a goal would
             # otherwise be paid for a delivery it never made
             carried = {a.carrying_shelf for a in self.agents if a.carrying_shelf}
-            candidates = [s for s in self.shelfs
+            candidates = [s for s in self._requestable_shelves
                           if s not in self.request_queue and s not in carried]
             if not candidates:
                 # tiny custom layouts: fall back to the previous candidate set
-                candidates = [s for s in self.shelfs if s not in self.request_queue]
+                candidates = [s for s in self._requestable_shelves if s not in self.request_queue]
             new_request = self.np_random.choice(candidates)
             self.request_queue[self.request_queue.index(shelf)] = new_request
             # also reward the agents

@@ -115,6 +115,109 @@ def test_demo_layout_delivers_a_requested_box_from_a_random_start(monkeypatch):
         env.close()
 
 
+def test_5x5_demo_supports_three_masked_deliveries_and_returns(monkeypatch):
+    from rware.warehouse import CompassAction as A
+    from train import DEMO_LAYOUTS, make_env, parse_args
+
+    monkeypatch.setattr(sys, "argv", ["train.py", "train", "--layout", "demo-5x5",
+                                      "--action-mode", "compass", "--action-cost-mode", "uniform",
+                                      "--action-masking", "--request-features", "--target-deliveries", "3"])
+    args = parse_args()
+    config = {"env_id": "rware-tiny-1ag-v2", "layout": DEMO_LAYOUTS[args.layout],
+              "request_queue_size": 1, "target_deliveries": args.target_deliveries,
+              "max_steps": args.max_steps, "action_mode": args.action_mode,
+              "action_cost_mode": args.action_cost_mode, "action_masking": args.action_masking,
+              "request_features": args.request_features}
+    env = make_env(config)
+    try:
+        observation, info = env.reset(seed=42, options={"requested_box_id": 2})
+        warehouse = env.unwrapped
+        assert warehouse.grid_size == (5, 5)
+        assert warehouse.goals == [(2, 4)]
+        assert env.action_space.n == 8
+        assert env.observation_space.contains(observation)
+
+        def play(actions):
+            nonlocal info
+            for action in actions:
+                assert info["action_mask"][action.value]
+                _, reward, terminated, truncated, info = env.step(action.value)
+                assert not truncated and not any(info["blocked_moves"])
+            return reward, terminated
+
+        play((A.EAST, A.SOUTH, A.TOGGLE_LOAD))
+        for count, to_goal, to_box in ((1, A.WEST, A.EAST), (2, A.EAST, A.WEST), (3, A.WEST, A.EAST)):
+            reward, terminated = play((A.SOUTH, to_goal, A.SOUTH, A.SOUTH))
+            assert reward == pytest.approx(9.99)
+            assert warehouse.deliveries_completed == count
+            assert terminated == (count == 3)
+            if count < 3:
+                reward, terminated = play((A.NORTH, A.NORTH, to_box, A.NORTH, A.TOGGLE_LOAD))
+                assert reward == pytest.approx(-0.01) and not terminated
+                assert warehouse.agents[0].carrying_shelf is None
+                play((to_goal, to_goal, A.TOGGLE_LOAD))
+    finally:
+        env.close()
+
+
+def test_barrier_demo_alternates_rear_boxes_and_delivers_by_flying():
+    from rware.warehouse import CompassAction as A
+    from train import DEMO_LAYOUTS, make_env
+
+    config = {"env_id": "rware-tiny-1ag-v2", "layout": DEMO_LAYOUTS["barrier"],
+              "request_queue_size": 1, "request_pool": [1, 2], "target_deliveries": 3,
+              "max_steps": 500, "action_mode": "compass", "action_cost_mode": "uniform",
+              "action_masking": True, "request_features": True, "task_target_features": True}
+    env = make_env(config)
+    try:
+        env.reset(seed=42, options={"requested_box_id": 1})
+        assert env.unwrapped.request_queue[0].id == 1
+        with pytest.raises(ValueError, match="outside the request pool"):
+            env.reset(seed=42, options={"requested_box_id": 3})
+        observation, info = env.reset(seed=42, options={"requested_box_id": 2})
+        warehouse = env.unwrapped
+        (agent,) = warehouse.agents
+        assert [(b.x, b.y) for b in warehouse.shelfs] == [(0, 0), (2, 0), (0, 2), (1, 2), (2, 2)]
+        assert observation[-13:-8] == pytest.approx((0.5, 0, 1, 0, 0))
+
+        def play(*actions):
+            nonlocal observation, info
+            for action in actions:
+                assert info["action_mask"][action.value]
+                observation, reward, terminated, truncated, info = env.step(action.value)
+                assert env.observation_space.contains(observation)
+                assert not truncated and not any(info["blocked_moves"])
+            return reward, terminated
+
+        play(A.EAST, A.TOGGLE_LOAD)
+        for count, (box_id, toward_goal, toward_box) in enumerate(
+            [(2, A.WEST, A.EAST), (1, A.EAST, A.WEST), (2, A.WEST, A.EAST)], start=1
+        ):
+            assert agent.carrying_shelf is warehouse.request_queue[0]
+            assert agent.carrying_shelf.id == box_id
+            goal_dx = 0.5 if box_id == 1 else -0.5
+            assert observation[-13:-8] == pytest.approx((goal_dx, 1, 0, 1, 0))
+            play(A.SOUTH)
+            assert not info["action_mask"][A.SOUTH.value]
+            play(A.ASCEND, A.SOUTH)
+            assert (agent.y, agent.z) == (2, 1)
+            assert not info["action_mask"][A.DESCEND.value]
+            reward, terminated = play(A.SOUTH, A.DESCEND, toward_goal, A.SOUTH)
+            assert reward == pytest.approx(9.99)
+            assert warehouse.deliveries_completed == count
+            assert terminated == (count == 3)
+            assert warehouse.request_queue[0].id == 3 - box_id
+            assert observation[-13:-8] == pytest.approx((-goal_dx, -1, 0, 0, 1))
+            if not terminated:
+                play(A.NORTH, toward_box, A.ASCEND, A.NORTH, A.NORTH, A.NORTH,
+                     A.DESCEND, A.TOGGLE_LOAD)
+                assert agent.carrying_shelf is None
+                assert observation[-13:-8] == pytest.approx((2 * goal_dx, 0, 1, 0, 0))
+                play(toward_goal, toward_goal, A.TOGGLE_LOAD)
+    finally:
+        env.close()
+
+
 def test_compass_demo_moves_and_replays_with_compass_action_names(capsys):
     from train import DEMO_LAYOUT, make_env, play_episode
     from rware.warehouse import CompassAction

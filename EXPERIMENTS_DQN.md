@@ -464,6 +464,154 @@ To watch the successful training episode:
   --model best --episodes 5 --seed 10042 --render --delay 0.05 --trace
 ```
 
+## 5×5 demo
+
+- Enlarge the open demo to a 5×5 grid with two symmetric box locations and a
+  centered goal. Keep one drone, one active request, compass moves, masking,
+  uniform costs, and request features. Keep K = 3, N = 500, and the same seed,
+  exploration schedule, and 500,000-step budget.
+- Compare deliveries and success during training. Evaluate the best checkpoint
+  on the same 20 fresh seeds for each initial request, as in the 3×3 run.
+- Result: At 485,000 steps, the best checkpoint completed all three deliveries
+  on all five evaluation seeds. At 490,000 steps, success was 60%. The final
+  checkpoint averaged 2.4 deliveries and 40% success. The first complete
+  evaluation episodes appeared late in the run.
+- Fresh-seed evaluation of the best checkpoint (seeds 100000–100019):
+  **20/20** completed all three deliveries with box 1 requested first, and
+  **20/20** completed them with box 2 requested first on the same seeds.
+
+```sh
+.venv/bin/python train.py train --layout demo-5x5 --action-mode compass \
+  --action-cost-mode uniform --action-masking --request-features \
+  --drones 1 --start-mode random --target-deliveries 3 --max-steps 500 \
+  --total-timesteps 500000 --seed 42 --exploration-fraction 0.04 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/one-drone-demo-5x5-k3
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-demo-5x5-k3/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-demo-5x5-k3 \
+  --model best --request-boxes 1 2 --episodes 20 --seed 100000
+.venv/bin/python train.py evaluate runs/one-drone-demo-5x5-k3 \
+  --model best --request-boxes 1 2 --episodes 1 --seed 10042 --render --delay 0.05 --trace
+```
+
+## Optional longer 5×5 run
+
+- First check the existing best checkpoint on the paired fresh seeds. If
+  the policy needs improvement, train for 1,000,000 steps with the same
+  settings. Use an exploration fraction of 0.02 to keep the original
+  20,000-step exploration decay. Compare success across several checkpoints.
+
+```sh
+.venv/bin/python train.py train --layout demo-5x5 --action-mode compass \
+  --action-cost-mode uniform --action-masking --request-features \
+  --drones 1 --start-mode random --target-deliveries 3 --max-steps 500 \
+  --total-timesteps 1000000 --seed 42 --exploration-fraction 0.02 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/one-drone-demo-5x5-k3-long
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-demo-5x5-k3-long/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-demo-5x5-k3-long \
+  --model best --request-boxes 1 2 --episodes 1 --seed 10042 --render --delay 0.05 --trace
+```
+
+## Barrier demo with alternating rear requests
+
+- Layout: `--layout barrier` has five rows and three columns. Two rear boxes
+  sit above a free aisle, a full row of three boxes, another aisle, and the goal.
+- First run: `--request-pool 1 2` picks the first rear box at random and then
+  alternates the two rear requests. The middle-row boxes stay movable. Omit
+  `--request-pool` in a later run to make all five boxes requestable.
+- Keep the masked compass settings from the 5×5 run: 500,000 steps, K = 3,
+  uniform costs, and request features. In playback, look for the drone to
+  ascend with the box, cross the middle row, and descend before delivering.
+- Result: Mean evaluation deliveries peaked at 1.4 at 490,000 and 500,000
+  steps. None of the five evaluation seeds reached three deliveries at any
+  checkpoint. On 10 matched fresh seeds, neither initial request produced a
+  successful episode (0/10 for each box).
+- Diagnostic: The best checkpoint unloaded after the first delivery on all
+  five checkpoint seeds, but could get stuck in flight on the next delivery
+  or while trying to put away the second box. Some exploratory training
+  episodes completed all three deliveries.
+
+```sh
+.venv/bin/python train.py train --layout barrier --request-pool 1 2 \
+  --action-mode compass --action-cost-mode uniform --action-masking \
+  --request-features --drones 1 --start-mode random --target-deliveries 3 \
+  --max-steps 500 --total-timesteps 500000 --seed 42 --exploration-fraction 0.04 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/one-drone-barrier-rear-k3
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-barrier-rear-k3/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-barrier-rear-k3 \
+  --model best --request-boxes 1 2 --episodes 10 --seed 100000
+.venv/bin/python train.py evaluate runs/one-drone-barrier-rear-k3 \
+  --model best --request-boxes 1 2 --episodes 1 --seed 10042 --render --delay 0.15 --trace
+```
+
+## Barrier run with task target features
+
+- Keep the barrier map and training settings. Add `--task-target-features`
+  to show the drone its current task phase and the offset to the relevant
+  target: a requested box when empty, the goal when carrying a requested
+  box, or an available storage cell when carrying another box.
+- Compare deliveries and full success on the same 10 fresh seeds for each
+  initial request. The rewards and action rules stay the same.
+- Result: Neither box reached three deliveries on the fresh-seed check
+  (0/10 each). The regular evaluation peaked at 1.0 delivery per episode
+  and finished at 1.0. The original barrier run reached 1.4 at 490,000 and
+  500,000 steps, so it is the stronger candidate for a longer run.
+
+```sh
+.venv/bin/python train.py train --layout barrier --request-pool 1 2 \
+  --action-mode compass --action-cost-mode uniform --action-masking \
+  --request-features --task-target-features --drones 1 --start-mode random \
+  --target-deliveries 3 --max-steps 500 --total-timesteps 500000 \
+  --seed 42 --exploration-fraction 0.04 --eval-freq 5000 --record-every 25 \
+  --output-dir runs/one-drone-barrier-task-target-k3
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-barrier-task-target-k3/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-barrier-task-target-k3 \
+  --model best --request-boxes 1 2 --episodes 10 --seed 100000
+.venv/bin/python train.py evaluate runs/one-drone-barrier-task-target-k3 \
+  --model best --request-boxes 1 2 --episodes 1 --seed 10042 --render --delay 0.15 --trace
+```
+
+## Longer barrier run
+
+- Repeat the original barrier setup for 1,000,000 steps with the same seed.
+  Use an exploration fraction of 0.02 to keep the 20,000-step decay.
+- Compare success and deliveries across checkpoints and repeat the paired
+  10-seed evaluation for each rear box at the best checkpoint.
+- Result: `best_model.zip` at 575,000 steps completed all three deliveries on
+  all five checkpoint seeds, averaging 47.2 actions.
+  The final checkpoint at 1,000,000 steps averaged 1.4 deliveries and 0%
+  success, so the best checkpoint is the one to use for the demo.
+- Fresh-seed evaluation of the best checkpoint (seeds 100000–100009):
+  **10/10** successes with box 1 requested first and **10/10** with box 2 on
+  the same seeds. Playback showed direct routes over the barrier.
+
+```sh
+.venv/bin/python train.py train --layout barrier --request-pool 1 2 \
+  --action-mode compass --action-cost-mode uniform --action-masking \
+  --request-features --drones 1 --start-mode random --target-deliveries 3 \
+  --max-steps 500 --total-timesteps 1000000 --seed 42 --exploration-fraction 0.02 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/one-drone-barrier-rear-k3-long
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-barrier-rear-k3-long/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-barrier-rear-k3-long \
+  --model best --request-boxes 1 2 --episodes 10 --seed 100000
+.venv/bin/python train.py evaluate runs/one-drone-barrier-rear-k3-long \
+  --model best --request-boxes 1 2 --episodes 1 --seed 10042 --render --delay 0.15 --trace
+```
+
 ## Template for the next run
 
 ```text
