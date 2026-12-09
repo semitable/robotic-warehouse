@@ -445,6 +445,10 @@ To watch the successful training episode:
   25–28 actions on each evaluation seed. `final_model.zip` delivered twice
   and successfully unloaded the second box on every seed, then timed out
   before a third delivery.
+- Fresh-seed evaluation of the best checkpoint (seeds 100000–100019):
+  **20/20** episodes completed all three deliveries with box 1 (top left) as
+  the initial request, and **20/20** did so with box 2 (top right). Each seed
+  was tested with both initial requests.
 
 ```sh
 .venv/bin/python train.py train --layout demo --action-mode compass \
