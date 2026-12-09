@@ -1,7 +1,7 @@
 import pytest
 
 from rware.utils.wrappers import CentralizedWarehouse
-from rware.warehouse import Action, Direction, RewardType, Warehouse
+from rware.warehouse import Action, CompassAction, Direction, RewardType, Warehouse
 
 
 @pytest.fixture
@@ -60,3 +60,36 @@ def test_reward_ranges_include_two_blocked_vertical_moves(env):
     assert reward == pytest.approx(-0.70)
     assert env.reward_range[0] <= min(info["agent_rewards"])
     assert wrapped.reward_range[0] <= reward
+
+
+def test_uniform_compass_costs_for_legal_and_rejected_actions():
+    env = Warehouse(3, 1, 1, 1, 0, 1, 1, None, None, RewardType.INDIVIDUAL,
+                    layout="....\n.XX.\n.gg.", target_deliveries=1,
+                    action_mode="compass", action_cost_mode="uniform")
+    try:
+        env.reset(seed=2)
+        (agent,) = env.agents
+        agent.x, agent.y = 0, 0
+        env.request_queue = [env.shelfs[0]]
+        env._recalc_grid()
+        actions_and_rewards = [
+            (CompassAction.NOOP, -0.01),
+            (CompassAction.WEST, -0.21),   # boundary
+            (CompassAction.TOGGLE_LOAD, -0.21),  # no box here
+            (CompassAction.DESCEND, -0.21),  # already on the ground
+            (CompassAction.ASCEND, -0.01),
+            (CompassAction.EAST, -0.01),
+            (CompassAction.DESCEND, -0.01),
+            (CompassAction.SOUTH, -0.01),
+            (CompassAction.TOGGLE_LOAD, -0.01),
+            (CompassAction.EAST, -0.21),  # blocked by the other box
+            (CompassAction.SOUTH, 9.99),  # delivery after paying for movement
+        ]
+        for action, expected in actions_and_rewards:
+            _, rewards, terminated, truncated, _ = env.step([action])
+            assert rewards == pytest.approx([expected])
+            assert terminated == (expected > 0)
+            assert not truncated
+        assert env.deliveries_completed == 1
+    finally:
+        env.close()

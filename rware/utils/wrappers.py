@@ -3,8 +3,6 @@ import math
 import gymnasium as gym
 import numpy as np
 
-from rware.warehouse import Action
-
 
 class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
     """Expose the full warehouse state and one joint action for all agents.
@@ -31,8 +29,10 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
     as the two-level version.
     """
 
-    def __init__(self, env, include_layout: bool = True):
-        gym.utils.RecordConstructorArgs.__init__(self, include_layout=include_layout)
+    def __init__(self, env, include_layout: bool = True, include_action_mask: bool = False):
+        gym.utils.RecordConstructorArgs.__init__(
+            self, include_layout=include_layout, include_action_mask=include_action_mask
+        )
         gym.Wrapper.__init__(self, env)
         warehouse = env.unwrapped
         spaces = env.action_space
@@ -44,6 +44,7 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
             raise ValueError("CentralizedWarehouse requires discrete, message-free actions")
 
         self.include_layout = include_layout
+        self.include_action_mask = include_action_mask
         self._action_counts = tuple(int(space.n) for space in spaces.spaces)
         self.action_space = gym.spaces.Discrete(math.prod(self._action_counts))
         self.reward_range = tuple(bound * warehouse.n_agents for bound in warehouse.reward_range)
@@ -65,6 +66,14 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
         self.observation_space = gym.spaces.Box(
             low=-1, high=high, shape=(observation_size,), dtype=np.float32
         )
+        if include_action_mask:
+            # Keep the mask with each observation so it follows replay-buffer transitions.
+            n = self.action_space.n
+            self.observation_space = gym.spaces.Box(
+                low=np.concatenate((self.observation_space.low, np.zeros(n, dtype=np.float32))),
+                high=np.concatenate((self.observation_space.high, np.ones(n, dtype=np.float32))),
+                dtype=np.float32,
+            )
 
     def _global_observation(self):
         warehouse = self.env.unwrapped
@@ -115,7 +124,14 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
 
     def reset(self, **kwargs):
         _, info = self.env.reset(**kwargs)
-        return self._global_observation(), self._with_mask(info)
+        info = self._with_mask(info)
+        return self._observation(info), info
+
+    def _observation(self, info):
+        state = self._global_observation()
+        if self.include_action_mask:
+            return np.concatenate((state, info["action_mask"]))
+        return state
 
     def step(self, action):
         if not self.action_space.contains(action):
@@ -132,13 +148,13 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
             reward = float(sum(rewards))
         info = self._with_mask(info)
         info["agent_rewards"] = tuple(float(value) for value in rewards)
-        return self._global_observation(), reward, terminated, truncated, info
+        return self._observation(info), reward, terminated, truncated, info
 
 
 class FlattenAgents(gym.Wrapper):
     def __init__(self, env):
         super().__init__(env)
-        sa_action_space = [len(Action), *env.msg_bits * (2,)]
+        sa_action_space = [len(self.unwrapped.action_type), *env.msg_bits * (2,)]
         if len(sa_action_space) == 1 and self.unwrapped.n_agents == 1:
             sa_action_space = gym.spaces.Discrete(sa_action_space[0])
         else:

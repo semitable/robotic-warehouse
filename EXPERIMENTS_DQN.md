@@ -185,6 +185,9 @@ To evaluate the final model on fresh seeds, run the same command once with
   is one. Check whether the drone turns toward the goal, leaves its starting
   cell, and keeps the requested box. Earlier runs have TensorBoard summaries
   and checkpoints, so exact training playback needs a run with recording enabled.
+- Result: The recorded repeat completed 20,000 steps and reproduced the
+  original across-corridor result. Deliveries appeared in three training
+  logging intervals, and both evaluation sets stayed at 0% success.
 
 ```sh
 .venv/bin/python train.py train --start-mode across-corridor --drones 1 \
@@ -198,6 +201,171 @@ To evaluate the final model on fresh seeds, run the same command once with
 .venv/bin/python train.py replay runs/one-drone-across-corridor-recorded \
   --episodes 1 10 30 --render --delay 0.05 --trace
 ```
+
+## Compact warehouse demo with rotation
+
+- Question: Can DQN learn to pick up and deliver a requested box from random
+  starts in a smaller warehouse with the current rotation-based actions?
+- Setup: `--layout demo` uses a 3×3 warehouse with two boxes, one active
+  request, and one goal. The drone starts unloaded with a random position
+  and heading. This run uses K = 1 and N = 500 and the usual action costs.
+  The exact map is saved in `config.json` for evaluation and training replay.
+- Measure delivery success and episode length. This is a demo setup with one
+  requested box and one delivery to finish, so those settings also differ
+  from the original one-drone random-start baseline.
+- Result: All 40 evaluation checkpoints had 0% success and averaged −5
+  reward over 500 steps. Deliveries appeared in eight training logging intervals.
+
+```sh
+.venv/bin/python train.py train --layout demo --drones 1 --start-mode random \
+  --target-deliveries 1 --max-steps 500 --total-timesteps 200000 \
+  --seed 42 --exploration-fraction 0.1 --eval-freq 5000 --record-every 25 \
+  --output-dir runs/one-drone-demo
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-demo/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-demo \
+  --model best --episodes 5 --seed 10042 --render --delay 0.15 --trace
+.venv/bin/python train.py replay runs/one-drone-demo
+```
+
+## Compact warehouse demo with compass moves
+
+- Question: Does direct movement help DQN learn pickup and delivery on the
+  same 3×3 map?
+- Setup: `--action-mode compass` replaces `FORWARD`, `LEFT`, and `RIGHT` with
+  `NORTH`, `SOUTH`, `WEST`, and `EAST`. These move one cell regardless of
+  heading. The same movement costs, rewards, and other actions apply.
+- Comparison: Keep the map, random starts, one active request, K, N, seed,
+  exploration schedule, and training budget from the rotation run. Compare
+  training deliveries, `evaluation/success`, and the best policy's replay.
+- Result: Across 40 checkpoints, evaluation success and deliveries stayed at
+  zero. Training deliveries appeared in 49 logging intervals, compared with
+  eight during the rotation run. The last checkpoint averaged −12.096 reward
+  at the 500-step limit.
+- Diagnostic: On the five checkpoint seeds, the best model chose `NOOP` on
+  1,651 of 2,500 steps and `TOGGLE_LOAD` on the rest. The final model chose
+  `EAST` or `WEST` on 1,891 steps. Neither checkpoint delivered on these seeds.
+
+```sh
+.venv/bin/python train.py train --layout demo --action-mode compass --drones 1 \
+  --start-mode random --target-deliveries 1 --max-steps 500 \
+  --total-timesteps 200000 --seed 42 --exploration-fraction 0.1 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/one-drone-demo-compass
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-demo-compass/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-demo-compass \
+  --model best --episodes 5 --seed 10042 --render --delay 0.15 --trace
+```
+
+## Compass run with uniform action costs
+
+- Question: Does removing the cost advantage of waiting help DQN learn to
+  deliver on the 3×3 map?
+- Setup: `--action-cost-mode uniform` charges 0.01 for every action. A blocked
+  move or rejected load/unload attempt costs an additional 0.20. A completed
+  delivery still earns +10 before the action cost. Keep the other settings
+  from the preceding compass run.
+- Compare `evaluation/success` and `evaluation/deliveries` across the two runs.
+  The reward totals include different costs, so use them to understand
+  behavior within each run.
+- Result: The run completed 200,000 steps. All 40 evaluation checkpoints
+  had zero deliveries and averaged −5 reward over 500 steps. Deliveries
+  appeared in 14 training logging intervals.
+
+```sh
+.venv/bin/python train.py train --layout demo --action-mode compass \
+  --action-cost-mode uniform --drones 1 --start-mode random \
+  --target-deliveries 1 --max-steps 500 --total-timesteps 200000 \
+  --seed 42 --exploration-fraction 0.1 --eval-freq 5000 --record-every 25 \
+  --output-dir runs/one-drone-demo-compass-uniform
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-demo-compass-uniform/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-demo-compass-uniform \
+  --model best --episodes 5 --seed 10042 --render --delay 0.15 --trace
+```
+
+## Masked compass run
+
+- Question: Does limiting DQN to valid actions help it learn delivery from
+  random starts on the 3×3 map?
+- Setup: `--action-masking` uses the warehouse mask for random exploration,
+  greedy choices, and the best next action in DQN's learning target. It also
+  disables the extra 0.20 penalty for rejected actions. The base cost stays
+  at 0.01, and a delivery still earns +10 before that cost.
+- Compare training deliveries and `evaluation/success` with the unmasked
+  uniform-cost run. `NOOP` and picking up an unrequested box are legal.
+  The mask covers actions invalid in the current state, rather than choices
+  that could be unhelpful later.
+- Result: This was the first run to deliver in evaluation from random starts.
+  At 55,000 steps, the policy delivered on two of five fixed seeds. The final
+  checkpoint also delivered on two of five, for 0.4 deliveries per episode and
+  40% success. The earlier adjacent and two-step runs delivered from prepared
+  starts only.
+- Replay: Both the best and final checkpoints delivered the requested box on
+  seeds 10042 and 10043 in five and six actions. The episode ended on delivery
+  (K = 1), with the box still loaded. On the other three seeds, the policy
+  picked up the right-hand box when the left-hand box was requested, then hit
+  the time limit with zero deliveries.
+
+```sh
+.venv/bin/python train.py train --layout demo --action-mode compass \
+  --action-cost-mode uniform --action-masking --drones 1 --start-mode random \
+  --target-deliveries 1 --max-steps 500 --total-timesteps 200000 \
+  --seed 42 --exploration-fraction 0.1 --eval-freq 5000 --record-every 25 \
+  --output-dir runs/one-drone-demo-compass-masked
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-demo-compass-masked/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-demo-compass-masked \
+  --model best --episodes 5 --seed 10042 --render --delay 0.15 --trace
+```
+
+## Masked compass run with K = 3
+
+- Question: Can the drone unload a delivered box and deliver another request
+  when the episode continues after the first delivery?
+- Setup: Repeat the masked compass run with K = 3 and the same 500-step
+  limit, seed, and budget. Use the existing unloading rule and delivery
+  reward. After the third delivery the episode ends.
+- Check `evaluation/deliveries` for partial progress and `evaluation/success`
+  for the share of episodes that deliver all three. In playback, check what
+  the drone does between the first and second deliveries.
+- Result: At 200,000 steps, evaluation averaged 0.4 deliveries per episode
+  and 0% success at reaching three deliveries.
+
+```sh
+.venv/bin/python train.py train --layout demo --action-mode compass \
+  --action-cost-mode uniform --action-masking --drones 1 --start-mode random \
+  --target-deliveries 3 --max-steps 500 --total-timesteps 200000 \
+  --seed 42 --exploration-fraction 0.1 --eval-freq 5000 --record-every 25 \
+  --output-dir runs/one-drone-demo-compass-masked-k3
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-demo-compass-masked-k3/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-demo-compass-masked-k3 \
+  --model best --episodes 5 --seed 10042 --render --delay 0.05 --trace
+```
+
+To test unloading by hand on the same map and seed:
+
+```sh
+.venv/bin/python human_play.py \
+  --run-config runs/one-drone-demo-compass-masked-k3/config.json \
+  --seed 10042 --display_info
+```
+
+1. Press `↑ P ↓ ← ↓` to pick up and deliver the requested box.
+2. Press `L` at the goal. The drone stays loaded because the goal is an aisle cell.
+3. Press `→ ↑ ↑ L` to return the box to its original storage cell and unload it.
+4. Press `← ← P ↓ → ↓` to deliver the next requested box.
 
 ## Template for the next run
 

@@ -9,14 +9,17 @@ from pathlib import Path
 
 import gymnasium as gym
 import numpy as np
-import rware  # noqa: F401 - register the warehouse environments
 import stable_baselines3
 import torch
 from stable_baselines3 import DQN
 from stable_baselines3.common.callbacks import BaseCallback
 
+from masked_dqn import MaskedDQN, MaskedDQNPolicy
+from rware.utils.run_env import make_run_env
 from rware.utils.wrappers import CentralizedWarehouse
-from rware.warehouse import Action, RewardType
+
+
+DEMO_LAYOUT = "X.X\n...\n.g."
 
 
 class EpisodeStatistics(gym.Wrapper):
@@ -75,26 +78,13 @@ class TrainingRecorder(gym.Wrapper):
 
 
 def make_env(config, render_mode=None):
-    start_mode = config.get("start_mode", "random")
-    env = gym.make(
-        config["env_id"],
-        target_deliveries=config["target_deliveries"],
-        max_steps=config["max_steps"],
-        max_inactivity_steps=None,
-        reward_type=RewardType.INDIVIDUAL,
-        request_queue_size=config.get("request_queue_size", 2),
-        easy_start=start_mode == "easy",
-        straight_start_steps={"adjacent": 1, "two-step": 2}.get(start_mode),
-        across_corridor_start=start_mode == "across-corridor",
-        render_mode=render_mode,
-        disable_env_checker=True,
-    )
-    return EpisodeStatistics(CentralizedWarehouse(env))
+    return EpisodeStatistics(CentralizedWarehouse(
+        make_run_env(config, render_mode), include_action_mask=config.get("action_masking", False)
+    ))
 
 
 def run_episode(model, env, seed, render=False, delay=0.1, log_every=0):
     def greedy_action(observation):
-        # Deliberately ignore action masks: this is a vanilla DQN baseline.
         action, _ = model.predict(observation, deterministic=True)
         return action
 
@@ -118,7 +108,7 @@ def play_episode(env, seed, select_action, render, delay, log_every):
         steps += 1
         if log_every and (steps == 1 or steps % log_every == 0 or terminated or truncated):
             actions = env.env.joint_to_agent_actions(int(action))
-            action_names = ", ".join(Action(a).name for a in actions)
+            action_names = ", ".join(env.unwrapped.action_type(a).name for a in actions)
             positions = [(int(a.x), int(a.y), int(a.z)) for a in env.unwrapped.agents]
             print(f"  step={steps} actions=({action_names}) positions={positions} "
                   f"reward={total_reward:.2f} deliveries={env.unwrapped.deliveries_completed}",
@@ -196,10 +186,18 @@ def parse_args():
                        help="fraction of training over which exploration decreases (default: 0.1)")
     train.add_argument("--drones", type=int, choices=(1, 2, 3), default=1,
                        help="number of drones (default: 1)")
+    train.add_argument("--layout", choices=("tiny", "demo"), default="tiny",
+                       help="demo uses a 3x3 warehouse with two boxes and one active request")
+    train.add_argument("--action-mode", choices=("rotation", "compass"), default="rotation",
+                       help="compass uses direct north, south, west and east moves")
+    train.add_argument("--action-cost-mode", choices=("standard", "uniform"), default="standard",
+                       help="uniform charges a base cost of 0.01 for every action")
+    train.add_argument("--action-masking", action="store_true",
+                       help="mask invalid actions in DQN and disable the extra invalid-action penalty")
     train.add_argument("--start-mode", choices=start_modes, default="random",
                        help="across-corridor starts loaded on the aisle opposite the requested shelf")
     train.add_argument("--target-deliveries", type=positive_int,
-                       help="deliveries to end an episode (defaults to 3 for random, 1 for loaded starts)")
+                       help="deliveries to end an episode (defaults to 1 for demo or loaded starts, otherwise 3)")
     train.add_argument("--max-steps", type=positive_int, default=500, help="N")
     train.add_argument("--seed", type=int, default=42)
     train.add_argument("--eval-freq", type=positive_int, default=10_000)
@@ -228,8 +226,10 @@ def parse_args():
         sub.choices[args.command].error("--delay must be a finite, non-negative number")
     if args.command == "train":
         loaded_start = args.start_mode != "random"
+        if args.layout == "demo" and args.start_mode == "across-corridor":
+            train.error("--layout demo has no aisle opposite a storage cell for across-corridor starts")
         if args.target_deliveries is None:
-            args.target_deliveries = 1 if loaded_start else 3
+            args.target_deliveries = 1 if loaded_start or args.layout == "demo" else 3
         if loaded_start and (args.drones != 1 or args.target_deliveries != 1):
             train.error(f"--start-mode {args.start_mode} requires --drones 1 and --target-deliveries 1")
     return args
@@ -239,10 +239,15 @@ def train(args):
     output_dir = args.output_dir or Path("runs") / datetime.now().strftime("dqn-%Y%m%d-%H%M%S")
     output_dir.mkdir(parents=True, exist_ok=False)
     loaded_start = args.start_mode != "random"
+    demo_layout = args.layout == "demo"
     config = {
         "env_id": f"rware-tiny-{args.drones}ag-v2",
+        "layout_name": args.layout,
+        "layout": DEMO_LAYOUT if demo_layout else None,
+        "action_mode": args.action_mode,
+        "action_cost_mode": args.action_cost_mode,
         "start_mode": args.start_mode,
-        "request_queue_size": 1 if loaded_start else 2,
+        "request_queue_size": 1 if loaded_start or demo_layout else 2,
         "target_deliveries": args.target_deliveries,
         "max_steps": args.max_steps,
         "seed": args.seed,
@@ -256,8 +261,9 @@ def train(args):
         "eval_seed": args.seed + 10_000,
         "eval_start_modes": [args.start_mode, "random"] if loaded_start else ["random"],
         "reward_type": "INDIVIDUAL (summed for the team)",
-        "action_masking": False,
-        "algorithm": "Stable-Baselines3 vanilla DQN",
+        "action_masking": args.action_masking,
+        "penalize_invalid_actions": not args.action_masking,
+        "algorithm": "Stable-Baselines3 masked DQN" if args.action_masking else "Stable-Baselines3 vanilla DQN",
         "stable_baselines3_version": stable_baselines3.__version__,
         "torch_version": torch.__version__,
     }
@@ -273,11 +279,13 @@ def train(args):
             eval_env = make_env({**config, "start_mode": mode})
             envs.callback(eval_env.close)
             eval_envs[prefix] = eval_env
-        model = DQN("MlpPolicy", env, seed=args.seed, verbose=1,
-                    tensorboard_log=str(output_dir / "tensorboard"),
-                    exploration_fraction=config["exploration_fraction"],
-                    exploration_initial_eps=config["exploration_initial_eps"],
-                    exploration_final_eps=config["exploration_final_eps"])
+        algorithm = MaskedDQN if args.action_masking else DQN
+        policy = MaskedDQNPolicy if args.action_masking else "MlpPolicy"
+        model = algorithm(policy, env, seed=args.seed, verbose=1,
+                          tensorboard_log=str(output_dir / "tensorboard"),
+                          exploration_fraction=config["exploration_fraction"],
+                          exploration_initial_eps=config["exploration_initial_eps"],
+                          exploration_final_eps=config["exploration_final_eps"])
         callback = TrainingMetrics(eval_envs, args.eval_freq, args.eval_episodes,
                                    config["eval_seed"], output_dir)
         print(f"Saving run to {output_dir}")
@@ -290,7 +298,8 @@ def evaluate(args):
     config = json.loads((args.run_dir / "config.json").read_text(encoding="utf-8"))
     if args.start_mode is not None:
         config["start_mode"] = args.start_mode
-    model = DQN.load(args.run_dir / f"{args.model}_model.zip")
+    algorithm = MaskedDQN if config.get("action_masking", False) else DQN
+    model = algorithm.load(args.run_dir / f"{args.model}_model.zip")
     env = make_env(config, render_mode="human" if args.render else None)
     try:
         for i in range(args.episodes):

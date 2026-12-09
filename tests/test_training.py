@@ -76,3 +76,128 @@ def test_recorded_training_episodes_replay_seeded_and_unseeded_resets(tmp_path, 
     assert "step=1 actions=(FORWARD)" in output
     assert "reward=9.95 deliveries=1" in output
     assert "step=3 actions=(NOOP)" in output
+
+
+def test_demo_layout_delivers_a_requested_box_from_a_random_start(monkeypatch):
+    from train import DEMO_LAYOUT, make_env, parse_args
+    from rware.warehouse import Action
+
+    monkeypatch.setattr(sys, "argv", ["train.py", "train", "--layout", "demo"])
+    args = parse_args()
+    assert args.target_deliveries == 1
+    config = {"env_id": "rware-tiny-1ag-v2", "layout": DEMO_LAYOUT,
+              "target_deliveries": args.target_deliveries, "max_steps": 500,
+              "request_queue_size": 1}
+    env = make_env(config)
+    try:
+        observation, _ = env.reset(seed=42)
+        assert env.observation_space.contains(observation)
+        assert env.action_space.n == 7
+        assert env.unwrapped.grid_size == (3, 3)
+        assert len(env.unwrapped.shelfs) == 2
+        (box,) = env.unwrapped.request_queue
+        (agent,) = env.unwrapped.agents
+        assert agent.carrying_shelf is None
+        assert (agent.x, agent.y) != (box.x, box.y)
+
+        actions = (Action.FORWARD, Action.FORWARD, Action.TOGGLE_LOAD,
+                   Action.RIGHT, Action.FORWARD, Action.RIGHT, Action.FORWARD,
+                   Action.LEFT, Action.FORWARD)
+        for step, action in enumerate(actions, start=1):
+            _, reward, terminated, truncated, info = env.step(action.value)
+            assert not any(info["blocked_moves"])
+            assert not truncated
+            assert terminated == (step == len(actions))
+        assert reward == pytest.approx(9.95)
+        assert info["deliveries"] == 1
+        assert agent.carrying_shelf is box
+    finally:
+        env.close()
+
+
+def test_compass_demo_moves_and_replays_with_compass_action_names(capsys):
+    from train import DEMO_LAYOUT, make_env, play_episode
+    from rware.warehouse import CompassAction
+
+    config = {"env_id": "rware-tiny-1ag-v2", "layout": DEMO_LAYOUT,
+              "action_mode": "compass", "target_deliveries": 1, "max_steps": 500,
+              "request_queue_size": 1}
+    env = make_env(config)
+    try:
+        _, info = env.reset(seed=42)
+        assert env.action_space.n == 8
+        assert info["action_mask"].tolist() == [True, False, True, False, True, True, False, False]
+
+        # The second WEST is blocked by the stationary box at (0, 0).
+        actions = iter((CompassAction.EAST, CompassAction.EAST, CompassAction.TOGGLE_LOAD,
+                        CompassAction.WEST, CompassAction.WEST, CompassAction.SOUTH,
+                        CompassAction.SOUTH))
+        result = play_episode(env, 42, lambda _: next(actions).value,
+                              render=False, delay=0, log_every=1)
+        assert result["length"] == 7
+        assert result["blocked_moves"] == 1
+        assert result["deliveries"] == 1 and result["success"]
+        assert result["reward"] == pytest.approx(9.49)
+        output = capsys.readouterr().out
+        assert "step=4 actions=(WEST) positions=[(1, 0, 0)]" in output
+        assert "step=5 actions=(WEST) positions=[(1, 0, 0)]" in output
+        assert "step=7 actions=(SOUTH) positions=[(1, 2, 0)]" in output
+    finally:
+        env.close()
+
+
+def test_masked_dqn_filters_warmup_exploration_and_next_state_values(tmp_path):
+    import numpy as np
+    import torch
+
+    from masked_dqn import MaskedDQN, MaskedDQNPolicy
+    from rware.warehouse import CompassAction
+    from train import DEMO_LAYOUT, make_env
+
+    config = {"env_id": "rware-tiny-1ag-v2", "layout": DEMO_LAYOUT,
+              "action_mode": "compass", "action_cost_mode": "uniform",
+              "action_masking": True, "target_deliveries": 1, "max_steps": 500,
+              "request_queue_size": 1}
+    env = make_env(config)
+    try:
+        observation, info = env.reset(seed=42)
+        mask = info["action_mask"]
+        assert env.observation_space.contains(observation)
+        assert np.array_equal(observation[-8:], mask)
+        model = MaskedDQN(MaskedDQNPolicy, env, buffer_size=16, seed=42)
+        with torch.no_grad():
+            for network in (model.q_net, model.q_net_target):
+                output = network.q_net[-1]
+                output.weight.zero_()
+                output.bias.zero_()
+                output.bias[CompassAction.NORTH.value] = 1000
+                output.bias[CompassAction.WEST.value] = 100
+                output.bias[CompassAction.EAST.value] = 2
+
+        model._last_obs = observation[None, :]
+        model.exploration_rate = 1.0
+        for _ in range(20):
+            actions, stored_actions = model._sample_action(learning_starts=100)
+            assert mask[actions[0]] and np.array_equal(actions, stored_actions)
+            sampled, _ = model.predict(observation)
+            assert mask[int(sampled)]
+        greedy, _ = model.predict(observation, deterministic=True)
+        assert int(greedy) == CompassAction.EAST.value
+
+        _, reward, _, _, blocked = env.step(CompassAction.WEST.value)
+        assert reward == pytest.approx(-0.01) and blocked["blocked_moves"] == (True,)
+        next_observation, _, _, _, _ = env.step(int(greedy))
+        _, reward, _, _, _ = env.step(CompassAction.TOGGLE_LOAD.value)
+        assert reward == pytest.approx(-0.01)
+
+        target_input, _ = model.policy.obs_to_tensor(next_observation)
+        target_values = model.q_net_target(target_input)[0]
+        assert torch.isneginf(target_values[CompassAction.NORTH.value])
+        assert int(target_values.argmax()) == CompassAction.WEST.value
+
+        model.save(tmp_path / "masked")
+        restored = MaskedDQN.load(tmp_path / "masked.zip")
+        action, _ = restored.predict(observation, deterministic=True)
+        assert int(action) == CompassAction.EAST.value
+    finally:
+        env.close()

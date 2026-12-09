@@ -257,6 +257,10 @@ where `<env_name>` is the name of the environment you want to play. For example,
 python human_play.py --env rware-tiny-2ag-v2
 ```
 
+To play a training run's environment, pass `--run-config runs/RUN_NAME/config.json`.
+With compass actions, the four arrow keys move directly. Add `--seed` to repeat
+the same starting scenario when resetting.
+
 Within the script, you can control a single agent at the time using the following keys:
 - Up Arrow keys: move current agent forward
 - Left/ Right Arrow keys: rotate current agent left/ right
