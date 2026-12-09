@@ -1,0 +1,38 @@
+{
+  "env_id": "rware-tiny-1ag-v2",
+  "layout_name": "barrier",
+  "layout": "X.X\n...\nXXX\n...\n.g.",
+  "action_mode": "compass",
+  "action_cost_mode": "uniform",
+  "start_mode": "random",
+  "request_queue_size": 1,
+  "request_pool": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "target_deliveries": 3,
+  "max_steps": 500,
+  "seed": 42,
+  "total_timesteps": 1000000,
+  "exploration_fraction": 0.02,
+  "exploration_initial_eps": 1.0,
+  "exploration_final_eps": 0.05,
+  "eval_freq": 5000,
+  "eval_episodes": 5,
+  "record_every": 25,
+  "eval_seed": 10042,
+  "eval_start_modes": [
+    "random"
+  ],
+  "reward_type": "INDIVIDUAL (summed for the team)",
+  "action_masking": true,
+  "request_features": true,
+  "task_target_features": false,
+  "penalize_invalid_actions": false,
+  "algorithm": "Stable-Baselines3 masked DQN",
+  "stable_baselines3_version": "2.7.1",
+  "torch_version": "2.8.0"
+}

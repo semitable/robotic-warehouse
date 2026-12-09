@@ -612,6 +612,37 @@ To watch the successful training episode:
   --model best --request-boxes 1 2 --episodes 1 --seed 10042 --render --delay 0.15 --trace
 ```
 
+## Barrier run with all five boxes
+
+- One drone and one active request. Rear boxes 1–2 and barrier-row boxes
+  3–5 were eligible for initial and subsequent requests. Kept K = 3,
+  N = 500, 1,000,000 training steps, and seed 42.
+- `best_model.zip` at 925,000 steps completed all three deliveries on all
+  five checkpoint seeds, averaging 47.8 steps. The final checkpoint
+  averaged 1.8 deliveries and succeeded on 1/5 seeds.
+- The best checkpoint reached **10/10 successes for each of the five
+  starting boxes** on paired fresh seeds 100000–100009. All 50 episodes
+  finished in 20–54 steps.
+- Forced playback on seed 10042 with box 1 first took 354 steps. The drone
+  waited 309 steps next to the goal while carrying the third requested box,
+  then moved west and delivered.
+
+```sh
+.venv/bin/python train.py train --layout barrier --request-pool 1 2 3 4 5 \
+  --action-mode compass --action-cost-mode uniform --action-masking \
+  --request-features --drones 1 --start-mode random --target-deliveries 3 \
+  --max-steps 500 --total-timesteps 1000000 --seed 42 --exploration-fraction 0.02 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/one-drone-barrier-all-boxes-k3
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-barrier-all-boxes-k3/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-barrier-all-boxes-k3 \
+  --model best --request-boxes 1 2 3 4 5 --episodes 10 --seed 100000
+.venv/bin/python train.py evaluate runs/one-drone-barrier-all-boxes-k3 \
+  --model best --request-boxes 1 2 3 4 5 --episodes 1 --seed 10042 --render --delay 0.15 --trace
+```
+
 ## Template for the next run
 
 ```text
