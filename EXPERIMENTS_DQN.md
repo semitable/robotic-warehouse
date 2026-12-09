@@ -367,6 +367,99 @@ To test unloading by hand on the same map and seed:
 3. Press `→ ↑ ↑ L` to return the box to its original storage cell and unload it.
 4. Press `← ← P ↓ → ↓` to deliver the next requested box.
 
+## Masked compass run with request features (K = 1)
+
+- Add normalized `dx`, `dy` to the requested box and a flag for carrying it.
+  Keep the K = 1 masked compass settings for comparison.
+- Evaluate each box on matching starting seeds. Box 1 is top left and box 2
+  is top right. Compare the success rate for each initial request.
+- Result: The final checkpoint delivered on four of five evaluation seeds
+  (80% success), up from two of five in the masked K = 1 run without the
+  extra features. The episode ended at the first delivery.
+
+```sh
+.venv/bin/python train.py train --layout demo --action-mode compass \
+  --action-cost-mode uniform --action-masking --request-features \
+  --drones 1 --start-mode random --target-deliveries 1 --max-steps 500 \
+  --total-timesteps 200000 --seed 42 --exploration-fraction 0.1 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/one-drone-demo-request-features
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-demo-request-features/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-demo-request-features \
+  --model best --request-boxes 1 2 --episodes 5 --seed 10042
+.venv/bin/python train.py evaluate runs/one-drone-demo-request-features \
+  --model best --request-boxes 1 2 --episodes 1 --seed 10042 --render --delay 0.05 --trace
+```
+
+## Masked compass run with request features (K = 3)
+
+- Test consecutive deliveries with the request features, masking, and
+  uniform costs from the K = 1 run. The two boxes alternate as requests.
+  The drone has to unload after the first two deliveries to continue.
+- Compare with the earlier masked K = 3 run without request features. Use
+  `evaluation/deliveries` for partial progress and `evaluation/success` for
+  completing all three deliveries before the 500-step limit.
+- Result: Mean evaluation deliveries held at 1.0 from 175,000 through
+  195,000 steps, then rose to 1.8 at 200,000. The final policy delivered twice
+  on four of five seeds and once on the fifth. All five timed out. In the four
+  two-delivery episodes, the drone unloaded after the first delivery and
+  stayed loaded after the second. Recorded training episode 325 reached all
+  three deliveries.
+
+```sh
+.venv/bin/python train.py train --layout demo --action-mode compass \
+  --action-cost-mode uniform --action-masking --request-features \
+  --drones 1 --start-mode random --target-deliveries 3 --max-steps 500 \
+  --total-timesteps 200000 --seed 42 --exploration-fraction 0.1 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/one-drone-demo-request-features-k3
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-demo-request-features-k3/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-demo-request-features-k3 \
+  --model best --request-boxes 1 2 --episodes 1 --seed 10042 --render --delay 0.05 --trace
+```
+
+To watch the successful training episode:
+
+```sh
+.venv/bin/python train.py replay runs/one-drone-demo-request-features-k3 \
+  --episodes 325 --render --delay 0.05 --trace
+```
+
+## Longer masked K = 3 run with request features
+
+- Increase the training budget to 500,000 steps. Set the exploration fraction
+  to 0.04 so exploration still decays over the first 20,000 steps. Keep the
+  other settings and evaluation seeds for comparison.
+- Look for sustained gains in `evaluation/deliveries` and completion of all
+  three deliveries in `evaluation/success`.
+- Result: The run completed all 500,000 steps and recorded 100 evaluation
+  checkpoints. The policy first reached three deliveries on all five seeds
+  at 225,000 steps. Performance varied after that, with the last perfect
+  checkpoint at 460,000. From 475,000 steps through the end, evaluations
+  averaged 2.0 deliveries and 0% success at reaching three deliveries.
+- Playback: `best_model.zip` at 390,000 steps completed all three deliveries in
+  25–28 actions on each evaluation seed. `final_model.zip` delivered twice
+  and successfully unloaded the second box on every seed, then timed out
+  before a third delivery.
+
+```sh
+.venv/bin/python train.py train --layout demo --action-mode compass \
+  --action-cost-mode uniform --action-masking --request-features \
+  --drones 1 --start-mode random --target-deliveries 3 --max-steps 500 \
+  --total-timesteps 500000 --seed 42 --exploration-fraction 0.04 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/one-drone-demo-request-features-k3-long
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/one-drone-demo-request-features-k3-long/tensorboard
+.venv/bin/python train.py evaluate runs/one-drone-demo-request-features-k3-long \
+  --model best --episodes 5 --seed 10042 --render --delay 0.05 --trace
+```
+
 ## Template for the next run
 
 ```text

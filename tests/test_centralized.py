@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from rware.utils.wrappers import CentralizedWarehouse
-from rware.warehouse import Action, RewardType, Warehouse
+from rware.warehouse import Action, CompassAction, RewardType, Warehouse
 
 
 def make_env(reward_type=RewardType.INDIVIDUAL, **kwargs):
@@ -139,6 +139,31 @@ def test_delivery_and_step_limit_can_happen_together():
     _, _, terminated, truncated, _ = env.step(Action.FORWARD.value * 7)
     assert terminated and truncated
     env.close()
+
+
+def test_request_features_follow_box_selection_and_pickup():
+    base = Warehouse(3, 1, 1, 1, 0, 1, 1, None, 500, RewardType.INDIVIDUAL,
+                     layout="X.X\n...\n.g.", action_mode="compass", target_deliveries=1)
+    env = CentralizedWarehouse(base, include_action_mask=True, include_request_features=True)
+    try:
+        left, _ = env.reset(seed=10042, options={"requested_box_id": 1})
+        right, _ = env.reset(seed=10042, options={"requested_box_id": 2})
+        assert env.observation_space.contains(left)
+        assert env.observation_space.contains(right)
+        # Swapping the request changes only the two flags and the x offset.
+        assert np.flatnonzero(left != right).tolist() == [26, 30, len(left) - 11]
+        assert left[-11:-8] == pytest.approx((-1.0, -0.5, 0.0))
+        assert right[-11:-8] == pytest.approx((0.0, -0.5, 0.0))
+
+        env.step(CompassAction.NORTH.value)
+        loaded, _, _, _, _ = env.step(CompassAction.TOGGLE_LOAD.value)
+        assert loaded[-11:-8] == pytest.approx((0.0, 0.0, 1.0))
+        for action in (CompassAction.SOUTH, CompassAction.WEST, CompassAction.SOUTH):
+            delivered, _, terminated, _, _ = env.step(action.value)
+        assert terminated
+        assert delivered[-11:-8] == pytest.approx((-0.5, -1.0, 0.0))
+    finally:
+        env.close()
 
 
 @pytest.mark.parametrize("target", [0, -1, 1.5, True])

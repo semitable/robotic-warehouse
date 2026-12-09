@@ -79,25 +79,29 @@ class TrainingRecorder(gym.Wrapper):
 
 def make_env(config, render_mode=None):
     return EpisodeStatistics(CentralizedWarehouse(
-        make_run_env(config, render_mode), include_action_mask=config.get("action_masking", False)
+        make_run_env(config, render_mode), include_action_mask=config.get("action_masking", False),
+        include_request_features=config.get("request_features", False),
     ))
 
 
-def run_episode(model, env, seed, render=False, delay=0.1, log_every=0):
+def run_episode(model, env, seed, render=False, delay=0.1, log_every=0, requested_box_id=None):
     def greedy_action(observation):
         action, _ = model.predict(observation, deterministic=True)
         return action
 
-    return play_episode(env, seed, greedy_action, render, delay, log_every)
+    return play_episode(env, seed, greedy_action, render, delay, log_every, requested_box_id)
 
 
-def play_episode(env, seed, select_action, render, delay, log_every):
-    observation, _ = env.reset(seed=seed)
+def play_episode(env, seed, select_action, render, delay, log_every, requested_box_id=None):
+    options = {"requested_box_id": requested_box_id} if requested_box_id is not None else None
+    observation, _ = env.reset(seed=seed, options=options)
     total_reward = 0.0
     steps = 0
     if log_every:
-        poses = [(int(a.x), int(a.y), int(a.z), a.dir.name) for a in env.unwrapped.agents]
-        print(f"  step=0 starts={poses} goals={env.unwrapped.goals}", flush=True)
+        warehouse = env.unwrapped
+        poses = [(int(a.x), int(a.y), int(a.z), a.dir.name) for a in warehouse.agents]
+        requests = [(box.id, int(box.x), int(box.y)) for box in warehouse.request_queue]
+        print(f"  step=0 starts={poses} goals={warehouse.goals} requests={requests}", flush=True)
     if render:
         env.render()
         time.sleep(delay)
@@ -194,6 +198,8 @@ def parse_args():
                        help="uniform charges a base cost of 0.01 for every action")
     train.add_argument("--action-masking", action="store_true",
                        help="mask invalid actions in DQN and disable the extra invalid-action penalty")
+    train.add_argument("--request-features", action="store_true",
+                       help="include the offset to the requested box and whether the drone carries it")
     train.add_argument("--start-mode", choices=start_modes, default="random",
                        help="across-corridor starts loaded on the aisle opposite the requested shelf")
     train.add_argument("--target-deliveries", type=positive_int,
@@ -212,6 +218,8 @@ def parse_args():
                           help="override the start mode saved in the run configuration")
     evaluate.add_argument("--episodes", type=positive_int, default=5)
     evaluate.add_argument("--seed", type=int, default=100_000)
+    evaluate.add_argument("--request-boxes", type=positive_int, nargs="+",
+                          help="evaluate each box ID as the initial request on the same seeds")
     replay = sub.add_parser("replay", help="list or play recorded training episodes")
     replay.add_argument("run_dir", type=Path, help="directory created with train --record-every")
     replay.add_argument("--episodes", type=positive_int, nargs="+",
@@ -262,6 +270,7 @@ def train(args):
         "eval_start_modes": [args.start_mode, "random"] if loaded_start else ["random"],
         "reward_type": "INDIVIDUAL (summed for the team)",
         "action_masking": args.action_masking,
+        "request_features": args.request_features,
         "penalize_invalid_actions": not args.action_masking,
         "algorithm": "Stable-Baselines3 masked DQN" if args.action_masking else "Stable-Baselines3 vanilla DQN",
         "stable_baselines3_version": stable_baselines3.__version__,
@@ -298,15 +307,27 @@ def evaluate(args):
     config = json.loads((args.run_dir / "config.json").read_text(encoding="utf-8"))
     if args.start_mode is not None:
         config["start_mode"] = args.start_mode
+    if args.request_boxes and (config.get("start_mode", "random") != "random"
+                               or config.get("request_queue_size", 2) != 1):
+        raise SystemExit("--request-boxes requires random starts and one active request.")
     algorithm = MaskedDQN if config.get("action_masking", False) else DQN
     model = algorithm.load(args.run_dir / f"{args.model}_model.zip")
     env = make_env(config, render_mode="human" if args.render else None)
     try:
-        for i in range(args.episodes):
-            print(f"Starting episode {i + 1} (seed {args.seed + i})", flush=True)
-            result = run_episode(model, env, args.seed + i, args.render, args.delay,
-                                 log_every=1 if args.trace else 25)
-            print(f"Episode {i + 1} (seed {args.seed + i}): {result}", flush=True)
+        for box_id in args.request_boxes or [None]:
+            results = []
+            for i in range(args.episodes):
+                seed = args.seed + i
+                label = f"seed {seed}" if box_id is None else f"seed {seed}, initial request box {box_id}"
+                print(f"Starting episode {i + 1} ({label})", flush=True)
+                result = run_episode(model, env, seed, args.render, args.delay,
+                                     log_every=1 if args.trace else 25, requested_box_id=box_id)
+                print(f"Episode {i + 1} ({label}): {result}", flush=True)
+                results.append(result)
+            if box_id is not None:
+                successes = sum(result["success"] for result in results)
+                print(f"Initial request box {box_id}: {successes}/{args.episodes} successful episodes",
+                      flush=True)
     finally:
         env.close()
 

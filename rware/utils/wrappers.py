@@ -15,7 +15,10 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
     - for each shelf by ID: x, y, requesting flag, carrying agent ID (0 if
       stationary); carried shelves have the same x/y as their carrier;
     - elapsed steps, inactive steps, and deliveries completed (-1 when the
-      corresponding limit or delivery target is off).
+      corresponding limit or delivery target is off);
+    - optionally, per agent: normalized x/y offset to the nearest requested
+      shelf and a flag for carrying a requested shelf. An agent carrying a
+      requested shelf sees zero offset. These fields precede the optional mask.
 
     The joint action is the row-major index of the per-agent actions, so for
     two agents with seven actions each it is ``a0 * 7 + a1``.
@@ -29,9 +32,11 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
     as the two-level version.
     """
 
-    def __init__(self, env, include_layout: bool = True, include_action_mask: bool = False):
+    def __init__(self, env, include_layout: bool = True, include_action_mask: bool = False,
+                 include_request_features: bool = False):
         gym.utils.RecordConstructorArgs.__init__(
-            self, include_layout=include_layout, include_action_mask=include_action_mask
+            self, include_layout=include_layout, include_action_mask=include_action_mask,
+            include_request_features=include_request_features,
         )
         gym.Wrapper.__init__(self, env)
         warehouse = env.unwrapped
@@ -45,6 +50,7 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
 
         self.include_layout = include_layout
         self.include_action_mask = include_action_mask
+        self.include_request_features = include_request_features
         self._action_counts = tuple(int(space.n) for space in spaces.spaces)
         self.action_space = gym.spaces.Discrete(math.prod(self._action_counts))
         self.reward_range = tuple(bound * warehouse.n_agents for bound in warehouse.reward_range)
@@ -52,6 +58,8 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
         grid_cells = math.prod(warehouse.grid_size)
         layout_size = 2 * grid_cells if include_layout else 0
         observation_size = layout_size + 6 * warehouse.n_agents + 4 * self._shelf_count + 3
+        if include_request_features:
+            observation_size += 3 * warehouse.n_agents
         high = max(
             *warehouse.grid_size,
             self._shelf_count,
@@ -84,8 +92,9 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
                 goals[y, x] = 1
             values.extend((*warehouse.highways.ravel(), *goals.ravel()))
 
+        agents = sorted(warehouse.agents, key=lambda agent: agent.id)
         carriers = {}
-        for agent in sorted(warehouse.agents, key=lambda agent: agent.id):
+        for agent in agents:
             shelf_id = agent.carrying_shelf.id if agent.carrying_shelf else 0
             if shelf_id:
                 carriers[shelf_id] = agent.id
@@ -100,6 +109,18 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
         values.extend((warehouse._cur_steps if warehouse.max_steps else -1,
                        warehouse._cur_inactive_steps if warehouse.max_inactivity_steps else -1,
                        warehouse.deliveries_completed if getattr(warehouse, "target_deliveries", None) is not None else -1))
+        if self.include_request_features:
+            height, width = warehouse.grid_size
+            for agent in agents:
+                if agent.carrying_shelf in warehouse.request_queue:
+                    values.extend((0.0, 0.0, 1.0))
+                else:
+                    requested = min(warehouse.request_queue, key=lambda shelf: (
+                        abs(shelf.x - agent.x) + abs(shelf.y - agent.y), shelf.id
+                    ), default=None)
+                    dx = (requested.x - agent.x) / max(1, width - 1) if requested else 0.0
+                    dy = (requested.y - agent.y) / max(1, height - 1) if requested else 0.0
+                    values.extend((dx, dy, 0.0))
         return np.asarray(values, dtype=np.float32)
 
     def action_masks(self) -> np.ndarray:

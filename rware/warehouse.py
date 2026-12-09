@@ -965,6 +965,9 @@ class Warehouse(gym.Env):
         return starts
 
     def reset(self, seed=None, options=None):
+        requested_box_id = (options or {}).get("requested_box_id")
+        if requested_box_id is not None and (self._delivery_starts or self.request_queue_size != 1):
+            raise ValueError("Choosing the first requested box requires random starts and one active request")
         if seed is not None:
             # setting seed
             super().reset(seed=seed, options=options)
@@ -1028,6 +1031,11 @@ class Warehouse(gym.Env):
                     self.shelfs, size=self.request_queue_size, replace=False
                 )
             )
+            if requested_box_id is not None:
+                if (isinstance(requested_box_id, bool) or not isinstance(requested_box_id, (int, np.integer))
+                        or not 1 <= requested_box_id <= len(self.shelfs)):
+                    raise ValueError(f"Requested box ID must be between 1 and {len(self.shelfs)}")
+                self.request_queue = [self.shelfs[requested_box_id - 1]]
 
         self._recalc_grid()
         return tuple([self._make_obs(agent) for agent in self.agents]), self._get_info()
