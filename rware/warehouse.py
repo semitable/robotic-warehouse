@@ -15,6 +15,7 @@ _LAYER_SHELFS = 1
 
 _DELIVERY_REWARD = 10.0
 _BLOCKED_MOVE_COST = 0.20
+_UNIFORM_ACTION_COST = 0.01
 
 
 class _VectorWriter:
@@ -41,6 +42,17 @@ class Action(Enum):
     DESCEND = 6
 
 
+class CompassAction(Enum):
+    NOOP = 0
+    NORTH = 1
+    SOUTH = 2
+    WEST = 3
+    EAST = 4
+    TOGGLE_LOAD = 5
+    ASCEND = 6
+    DESCEND = 7
+
+
 _ACTION_COSTS = {
     Action.NOOP: 0.01,
     Action.FORWARD: 0.05,
@@ -61,6 +73,12 @@ class Direction(Enum):
 
 _CLOCKWISE_DIRECTIONS = (Direction.UP, Direction.RIGHT, Direction.DOWN, Direction.LEFT)
 _DIRECTION_OFFSETS = ((0, -1), (1, 0), (0, 1), (-1, 0))
+_COMPASS_DIRECTIONS = {
+    CompassAction.NORTH: Direction.UP,
+    CompassAction.SOUTH: Direction.DOWN,
+    CompassAction.WEST: Direction.LEFT,
+    CompassAction.EAST: Direction.RIGHT,
+}
 
 
 class RewardType(Enum):
@@ -120,21 +138,15 @@ class Agent(Entity):
         else:
             return (_LAYER_AGENTS,)
 
-    def req_location(self, grid_size) -> Tuple[int, int]:
+    def req_location(self, grid_size, move_direction=None) -> Tuple[int, int]:
         if self.req_action != Action.FORWARD:
             return self.x, self.y
-        elif self.dir == Direction.UP:
-            return self.x, max(0, self.y - 1)
-        elif self.dir == Direction.DOWN:
-            return self.x, min(grid_size[0] - 1, self.y + 1)
-        elif self.dir == Direction.LEFT:
-            return max(0, self.x - 1), self.y
-        elif self.dir == Direction.RIGHT:
-            return min(grid_size[1] - 1, self.x + 1), self.y
+        return self.forward_location(grid_size, move_direction or self.dir)
 
-        raise ValueError(
-            f"Direction is {self.dir}. Should be one of {[v for v in Direction]}"
-        )
+    def forward_location(self, grid_size, direction) -> Tuple[int, int]:
+        dx, dy = _DIRECTION_OFFSETS[_CLOCKWISE_DIRECTIONS.index(direction)]
+        return (min(max(self.x + dx, 0), grid_size[1] - 1),
+                min(max(self.y + dy, 0), grid_size[0] - 1))
 
     def req_direction(self) -> Direction:
         if self.req_action == Action.RIGHT:
@@ -192,6 +204,9 @@ class Warehouse(gym.Env):
         adjacent_start: bool = False,
         straight_start_steps: Optional[int] = None,
         across_corridor_start: bool = False,
+        action_mode: str = "rotation",
+        action_cost_mode: str = "standard",
+        penalize_invalid_actions: bool = True,
     ):
         """The robotic warehouse environment
 
@@ -264,6 +279,10 @@ class Warehouse(gym.Env):
             moves from a goal, facing it on a clear aisle.
         :param across_corridor_start: Start one loaded drone across the aisle
             from the requested shelf, facing its former storage cell.
+        :param action_mode: Use rotation and forward actions or direct compass moves.
+        :param action_cost_mode: Uniform costs charge each action 0.01, plus
+            0.20 for a blocked movement or an invalid load/unload attempt.
+        :param penalize_invalid_actions: Charge the extra penalty for rejected actions.
         """
 
         self.goals: List[Tuple[int, int]] = []
@@ -308,8 +327,14 @@ class Warehouse(gym.Env):
         self.sensor_range = sensor_range
         self.max_inactivity_steps: Optional[int] = max_inactivity_steps
         self.reward_type = reward_type
+        if action_cost_mode not in ("standard", "uniform"):
+            raise ValueError(f"Unknown action cost mode: {action_cost_mode!r}")
+        self.action_cost_mode = action_cost_mode
+        self._action_costs = (dict.fromkeys(_ACTION_COSTS, _UNIFORM_ACTION_COST)
+                              if action_cost_mode == "uniform" else _ACTION_COSTS)
+        self._invalid_action_penalty = _BLOCKED_MOVE_COST if penalize_invalid_actions else 0.0
         self.reward_range = (
-            -(max(_ACTION_COSTS.values()) + _BLOCKED_MOVE_COST),
+            -(max(self._action_costs.values()) + self._invalid_action_penalty),
             _DELIVERY_REWARD * len(self.goals) + _DELIVERY_REWARD / 2,
         )
 
@@ -325,7 +350,10 @@ class Warehouse(gym.Env):
 
         self.normalised_coordinates = normalised_coordinates
 
-        sa_action_space = [len(Action), *msg_bits * (2,)]
+        if action_mode not in ("rotation", "compass"):
+            raise ValueError(f"Unknown action mode: {action_mode!r}")
+        self.action_type = CompassAction if action_mode == "compass" else Action
+        sa_action_space = [len(self.action_type), *msg_bits * (2,)]
         if len(sa_action_space) == 1:
             sa_action_space = gym.spaces.Discrete(sa_action_space[0])
         else:
@@ -830,39 +858,41 @@ class Warehouse(gym.Env):
         Conflicts with other drones depend on their simultaneous actions, so
         they are resolved in ``step`` and are not masked.
         """
-        masks = np.ones((len(self.agents), len(Action)), dtype=bool)
+        masks = np.ones((len(self.agents), len(self.action_type)), dtype=bool)
         for index, agent in enumerate(self.agents):
             masks[index] = self._valid_actions(agent)
         return masks
 
     def _valid_actions(self, agent: Agent) -> np.ndarray:
-        valid = np.ones(len(Action), dtype=bool)
+        action_type = self.action_type
+        valid = np.ones(len(action_type), dtype=bool)
         shelf_here = self.grid[_LAYER_SHELFS, agent.y, agent.x]
 
-        requested = agent.req_action
-        agent.req_action = Action.FORWARD
-        target_x, target_y = agent.req_location(self.grid_size)
-        agent.req_action = requested
-        if (target_x, target_y) == (agent.x, agent.y):
-            valid[Action.FORWARD.value] = False
-        elif agent.carrying_shelf and agent.z == 0:
-            target_shelf = self.grid[_LAYER_SHELFS, target_y, target_x]
-            carrier = self.grid[_LAYER_AGENTS, target_y, target_x]
-            carried_away = carrier and self.agents[carrier - 1].carrying_shelf
-            if target_shelf and not carried_away:
-                valid[Action.FORWARD.value] = False
+        horizontal_moves = (_COMPASS_DIRECTIONS.items() if action_type is CompassAction
+                            else ((Action.FORWARD, agent.dir),))
+        for action, direction in horizontal_moves:
+            x, y = agent.forward_location(self.grid_size, direction)
+            valid[action.value] = ((x, y) != (agent.x, agent.y)
+                                   and not self._shelf_blocks_move(agent, x, y))
 
-        if agent.z != 0:
-            valid[Action.TOGGLE_LOAD.value] = False
-        elif agent.carrying_shelf:
-            valid[Action.TOGGLE_LOAD.value] = not self._is_highway(agent.x, agent.y)
-        else:
-            valid[Action.TOGGLE_LOAD.value] = bool(shelf_here)
-
+        valid[action_type.TOGGLE_LOAD.value] = self._can_toggle_load(agent)
         own_shelf = agent.carrying_shelf is not None and shelf_here == agent.carrying_shelf.id
-        valid[Action.ASCEND.value] = agent.z == 0 and (not shelf_here or own_shelf)
-        valid[Action.DESCEND.value] = agent.z == 1 and not shelf_here
+        valid[action_type.ASCEND.value] = agent.z == 0 and (not shelf_here or own_shelf)
+        valid[action_type.DESCEND.value] = agent.z == 1 and not shelf_here
         return valid
+
+    def _can_toggle_load(self, agent):
+        if agent.z != 0:
+            return False
+        if agent.carrying_shelf:
+            return not self._is_highway(agent.x, agent.y)
+        return bool(self.grid[_LAYER_SHELFS, agent.y, agent.x])
+
+    def _shelf_blocks_move(self, agent, x, y):
+        if not agent.carrying_shelf or agent.z != 0 or not self.grid[_LAYER_SHELFS, y, x]:
+            return False
+        occupant = self.grid[_LAYER_AGENTS, y, x]
+        return not (occupant and self.agents[occupant - 1].carrying_shelf)
 
     def _recalc_grid(self):
         self.grid[:] = 0
@@ -1007,15 +1037,22 @@ class Warehouse(gym.Env):
     ) -> Tuple[List[np.ndarray], List[float], bool, bool, Dict]:
         assert len(actions) == len(self.agents)
 
+        move_directions = []
         for agent, action in zip(self.agents, actions):
             if self.msg_bits > 0:
-                agent.req_action = Action(action[0])
+                choice = self.action_type(action[0])
                 agent.message[:] = action[1:]
             else:
-                agent.req_action = Action(action)
+                choice = self.action_type(action)
+            direction = _COMPASS_DIRECTIONS.get(choice)
+            move_directions.append(direction)
+            agent.req_action = Action.FORWARD if direction is not None else Action[choice.name]
 
         attempted_actions = [agent.req_action for agent in self.agents]
         initial_positions = [(agent.x, agent.y, agent.z) for agent in self.agents]
+        invalid_loads = [self.action_cost_mode == "uniform" and action == Action.TOGGLE_LOAD
+                         and not self._can_toggle_load(agent)
+                         for agent, action in zip(self.agents, attempted_actions)]
 
         # # stationary agents will certainly stay where they are
         # stationary_agents = [agent for agent in self.agents if agent.action != Action.FORWARD]
@@ -1026,9 +1063,9 @@ class Warehouse(gym.Env):
 
         G = nx.DiGraph()
 
-        for agent in self.agents:
+        for agent, direction in zip(self.agents, move_directions):
             start = agent.x, agent.y, agent.z
-            target_x, target_y = agent.req_location(self.grid_size)
+            target_x, target_y = agent.req_location(self.grid_size, direction)
             target_z = agent.z
             if agent.req_action == Action.ASCEND and agent.z == 0:
                 shelf_id = self.grid[_LAYER_SHELFS, agent.y, agent.x]
@@ -1040,17 +1077,9 @@ class Warehouse(gym.Env):
             target = target_x, target_y, target_z
 
             if (
-                agent.carrying_shelf
-                and agent.z == 0
-                and agent.req_action == Action.FORWARD
+                agent.req_action == Action.FORWARD
                 and start != target
-                and self.grid[_LAYER_SHELFS, target[1], target[0]]
-                and not (
-                    self.grid[_LAYER_AGENTS, target[1], target[0]]
-                    and self.agents[
-                        self.grid[_LAYER_AGENTS, target[1], target[0]] - 1
-                    ].carrying_shelf
-                )
+                and self._shelf_blocks_move(agent, target_x, target_y)
             ):
                 # there's a standing shelf at the target location
                 # our agent is carrying a shelf so there's no way
@@ -1092,11 +1121,13 @@ class Warehouse(gym.Env):
 
         rewards = np.zeros(self.n_agents)
 
-        for agent in self.agents:
+        for agent, direction in zip(self.agents, move_directions):
             agent.prev_x, agent.prev_y = agent.x, agent.y
 
             if agent.req_action == Action.FORWARD:
-                agent.x, agent.y = agent.req_location(self.grid_size)
+                agent.x, agent.y = agent.req_location(self.grid_size, direction)
+                if direction is not None and (agent.x, agent.y) != (agent.prev_x, agent.prev_y):
+                    agent.dir = direction
                 if agent.carrying_shelf:
                     agent.carrying_shelf.x, agent.carrying_shelf.y = agent.x, agent.y
             elif agent.req_action == Action.ASCEND and agent.z == 0:
@@ -1165,9 +1196,9 @@ class Warehouse(gym.Env):
             blocked = (action in (Action.FORWARD, Action.ASCEND, Action.DESCEND)
                        and (agent.x, agent.y, agent.z) == start)
             blocked_moves.append(blocked)
-            rewards[index] -= _ACTION_COSTS[action]
-            if blocked:
-                rewards[index] -= _BLOCKED_MOVE_COST
+            rewards[index] -= self._action_costs[action]
+            if blocked or invalid_loads[index]:
+                rewards[index] -= self._invalid_action_penalty
 
         if shelf_delivered:
             self._cur_inactive_steps = 0
