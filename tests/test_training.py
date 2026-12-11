@@ -218,6 +218,68 @@ def test_barrier_demo_alternates_rear_boxes_and_delivers_by_flying():
         env.close()
 
 
+def test_two_drone_barrier_delivers_parallel_requests(monkeypatch):
+    from rware.warehouse import CompassAction as A
+    from train import make_env, parse_args, training_config
+
+    monkeypatch.setattr(sys, "argv", [
+        "train.py", "train", "--layout", "barrier-two-goals", "--drones", "2",
+        "--request-pool", "1", "2", "3", "4", "5", "--action-mode", "compass",
+        "--action-cost-mode", "uniform", "--action-masking", "--request-features",
+    ])
+    config = training_config(parse_args())
+    assert config["request_queue_size"] == 2
+    assert config["target_deliveries"] == 3
+    env = make_env(config)
+    try:
+        env.reset(seed=42)
+        warehouse = env.unwrapped
+        assert warehouse.goals == [(0, 4), (2, 4)]
+        assert env.action_space.n == 64
+        assert len({box.id for box in warehouse.request_queue}) == 2
+
+        # Set up both rear pickups, then use the same joint actions as training.
+        rear_boxes = warehouse.shelfs[:2]
+        warehouse.request_queue[:] = rear_boxes
+        for agent, box in zip(warehouse.agents, rear_boxes):
+            agent.x, agent.y = box.x, box.y
+        warehouse._recalc_grid()
+
+        def play(left, right):
+            action = env.env.agent_to_joint_action((left.value, right.value))
+            assert env.env.action_masks()[action]
+            observation, reward, terminated, truncated, info = env.step(action)
+            assert env.observation_space.contains(observation)
+            assert not truncated
+            return reward, terminated, info
+
+        for action in (A.TOGGLE_LOAD, A.SOUTH, A.ASCEND, A.SOUTH, A.SOUTH, A.DESCEND):
+            play(action, action)
+        reward, terminated, info = play(A.SOUTH, A.SOUTH)
+        assert info["agent_rewards"] == pytest.approx((9.99, 9.99))
+        assert reward == pytest.approx(19.98)
+        assert warehouse.deliveries_completed == 2 and not terminated
+        replacement_ids = {box.id for box in warehouse.request_queue}
+        assert len(warehouse.request_queue) == len(replacement_ids) == 2
+        assert replacement_ids <= {3, 4, 5}
+        assert play(A.NOOP, A.NOOP)[0] == pytest.approx(-0.02)
+        assert warehouse.deliveries_completed == 2
+
+        for action in (A.NORTH, A.ASCEND, A.NORTH, A.NORTH, A.NORTH, A.DESCEND, A.TOGGLE_LOAD):
+            play(action, action)
+        # At least one of the two replacement boxes is on a side of the barrier.
+        third_box = next(box for box in warehouse.request_queue if box.x != 1)
+        delivering_agent = 0 if third_box.x == 0 else 1
+        actions = [A.NOOP, A.NOOP]
+        for action in (A.SOUTH, A.SOUTH, A.TOGGLE_LOAD, A.SOUTH, A.SOUTH):
+            actions[delivering_agent] = action
+            reward, terminated, info = play(*actions)
+        assert reward == pytest.approx(9.98)
+        assert terminated and info["success"] and info["deliveries"] == 3
+    finally:
+        env.close()
+
+
 def test_compass_demo_moves_and_replays_with_compass_action_names(capsys):
     from train import DEMO_LAYOUT, make_env, play_episode
     from rware.warehouse import CompassAction

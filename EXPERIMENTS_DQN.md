@@ -643,6 +643,42 @@ To watch the successful training episode:
   --model best --request-boxes 1 2 3 4 5 --episodes 1 --seed 10042 --render --delay 0.15 --trace
 ```
 
+## Two-drone barrier run
+
+- Use the same 3×5 barrier with two shared delivery tables in the bottom
+  corners. Start two drones and keep two distinct requests active across
+  all five boxes. Each delivery frees a request slot for another box.
+- Keep masked compass actions, uniform costs, and request features. A
+  single DQN now chooses among 64 joint actions. Keep K = 3 team deliveries,
+  N = 500 joint steps, and the previous 1,000,000-step training budget.
+- The best checkpoint at 975,000 steps completed all three deliveries on
+  **3/5** checkpoint seeds and averaged 2.4 deliveries. The evaluation at
+  1,000,000 steps dropped to **0/5**, averaging 0.8 deliveries.
+- On 20 fresh seeds (100000–100019), the best checkpoint succeeded on
+  **3/20** and averaged 1.55 deliveries. The saved final model succeeded
+  on **1/20** and averaged 1.20.
+- Playback seed 100000 timed out after two deliveries. At the end, one
+  drone moved back and forth while the other repeatedly picked up and put
+  down the same box. On seed 100009, both drones contributed to three
+  deliveries in 39 steps.
+
+```sh
+.venv/bin/python train.py train --layout barrier-two-goals \
+  --drones 2 --request-pool 1 2 3 4 5 \
+  --action-mode compass --action-cost-mode uniform --action-masking \
+  --request-features --start-mode random --target-deliveries 3 \
+  --max-steps 500 --total-timesteps 1000000 --seed 42 --exploration-fraction 0.02 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/two-drone-barrier-k3
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/two-drone-barrier-k3/tensorboard
+.venv/bin/python train.py evaluate runs/two-drone-barrier-k3 \
+  --model best --episodes 20 --seed 100000
+.venv/bin/python train.py evaluate runs/two-drone-barrier-k3 \
+  --model best --episodes 1 --seed 100009 --render --delay 0.15 --trace
+```
+
 ## Template for the next run
 
 ```text

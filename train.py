@@ -24,6 +24,7 @@ DEMO_LAYOUTS = {
     "demo": DEMO_LAYOUT,
     "demo-5x5": ".....\n.X.X.\n.....\n.....\n..g..",
     "barrier": "X.X\n...\nXXX\n...\n.g.",
+    "barrier-two-goals": "X.X\n...\nXXX\n...\ng.g",
 }
 
 
@@ -197,7 +198,7 @@ def parse_args():
     train.add_argument("--drones", type=int, choices=(1, 2, 3), default=1,
                        help="number of drones (default: 1)")
     train.add_argument("--layout", choices=("tiny", *DEMO_LAYOUTS), default="tiny",
-                       help="custom layouts use one active request")
+                       help="tiny and barrier-two-goals use two active requests on random starts")
     train.add_argument("--request-pool", type=positive_int, nargs="+",
                        help="limit requests to these box IDs on random starts")
     train.add_argument("--action-mode", choices=("rotation", "compass"), default="rotation",
@@ -213,7 +214,7 @@ def parse_args():
     train.add_argument("--start-mode", choices=start_modes, default="random",
                        help="across-corridor starts loaded on the aisle opposite the requested shelf")
     train.add_argument("--target-deliveries", type=positive_int,
-                       help="deliveries to end an episode (defaults to 1 for demo or loaded starts, otherwise 3)")
+                       help="team deliveries to end an episode (defaults to 1 with one request, otherwise 3)")
     train.add_argument("--max-steps", type=positive_int, default=500, help="N")
     train.add_argument("--seed", type=int, default=42)
     train.add_argument("--eval-freq", type=positive_int, default=10_000)
@@ -248,26 +249,24 @@ def parse_args():
             train.error(f"--layout {args.layout} has no suitable across-corridor starts")
         if loaded_start and args.request_pool is not None:
             train.error("--request-pool requires --start-mode random")
+        two_requests = not loaded_start and args.layout in ("tiny", "barrier-two-goals")
+        args.request_queue_size = 2 if two_requests else 1
         if args.target_deliveries is None:
-            args.target_deliveries = 1 if loaded_start or args.layout in DEMO_LAYOUTS else 3
+            args.target_deliveries = 3 if two_requests else 1
         if loaded_start and (args.drones != 1 or args.target_deliveries != 1):
             train.error(f"--start-mode {args.start_mode} requires --drones 1 and --target-deliveries 1")
     return args
 
 
-def train(args):
-    output_dir = args.output_dir or Path("runs") / datetime.now().strftime("dqn-%Y%m%d-%H%M%S")
-    output_dir.mkdir(parents=True, exist_ok=False)
-    loaded_start = args.start_mode != "random"
-    demo_layout = DEMO_LAYOUTS.get(args.layout)
-    config = {
+def training_config(args):
+    return {
         "env_id": f"rware-tiny-{args.drones}ag-v2",
         "layout_name": args.layout,
-        "layout": demo_layout,
+        "layout": DEMO_LAYOUTS.get(args.layout),
         "action_mode": args.action_mode,
         "action_cost_mode": args.action_cost_mode,
         "start_mode": args.start_mode,
-        "request_queue_size": 1 if loaded_start or demo_layout else 2,
+        "request_queue_size": args.request_queue_size,
         "request_pool": args.request_pool,
         "target_deliveries": args.target_deliveries,
         "max_steps": args.max_steps,
@@ -280,7 +279,7 @@ def train(args):
         "eval_episodes": args.eval_episodes,
         "record_every": args.record_every,
         "eval_seed": args.seed + 10_000,
-        "eval_start_modes": [args.start_mode, "random"] if loaded_start else ["random"],
+        "eval_start_modes": [args.start_mode, "random"] if args.start_mode != "random" else ["random"],
         "reward_type": "INDIVIDUAL (summed for the team)",
         "action_masking": args.action_masking,
         "request_features": args.request_features,
@@ -290,6 +289,12 @@ def train(args):
         "stable_baselines3_version": stable_baselines3.__version__,
         "torch_version": torch.__version__,
     }
+
+
+def train(args):
+    config = training_config(args)
+    output_dir = args.output_dir or Path("runs") / datetime.now().strftime("dqn-%Y%m%d-%H%M%S")
+    output_dir.mkdir(parents=True, exist_ok=False)
     (output_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     with ExitStack() as envs:
         env = make_env(config)
