@@ -777,6 +777,227 @@ on seed 100001 took 94 steps.
   --model best --episodes 1 --seed 100001 --render --delay 0.15 --trace
 ```
 
+## Evaluation protocol from here on
+
+Runs above selected `best_model.zip` from five evaluation episodes and used
+training seed 42 only, so small differences between them (for example 3/20
+vs 1/20) are within run-to-run noise. They are not rerun. From this point:
+
+- Checkpoint evaluation uses **20** fixed seeds (10042–10061), the new
+  `--eval-episodes` default, so `best_model.zip` is chosen on 20 episodes.
+- Each setting is trained with **three seeds (42, 43, 44)**. Report the mean
+  and range over seeds of mean deliveries and success on the 20 fresh seeds
+  (100000–100019) for the best and the final checkpoint.
+
+## Two-drone barrier with tuned (Double) DQN
+
+- Question: Do stronger DQN settings than the Stable-Baselines3 defaults
+  improve two-drone learning and stop the collapse after the best checkpoint?
+- Settings changed from the raw-coordinate two-drone K = 3 run (per-drone
+  mask): Q-network 256×256 instead of 64×64; Double DQN targets; learning rate
+  2.5e-4 decaying linearly to 0 instead of a constant 1e-4; batch 128 instead
+  of 32; target network copied every 2,000 steps instead of 10,000; 20,000
+  random valid steps before learning instead of 100; exploration over 15% of
+  training (150,000 steps) instead of 2%. Evaluation every 10,000 steps.
+- These changes are tested together. Observation and rewards are unchanged,
+  so this separates algorithm settings from the per-drone task assignment
+  planned next.
+- Request pool: all five boxes, two active requests (same as the earlier
+  two-drone runs).
+- Result: All three seeds learned the task. Evaluation success on the 20
+  checkpoint seeds first reached 100% at 520,000 (seed 42), 540,000 (seed 43)
+  and 450,000 steps (seed 44), and was 100% at every evaluation from about
+  700,000 steps to the end. No seed collapsed at the end of training.
+
+| Setting | Checkpoint | Successes on 20 fresh seeds (per seed) | Mean episode length |
+|---|---|---:|---:|
+| Default DQN, seed 42 | Best | 3/20 | – |
+| Default DQN, seed 42 | Final | 1/20 | – |
+| Tuned Double DQN, seeds 42/43/44 | Best | 20/20, 20/20, 20/20 | 18.5, 16.9, 17.7 |
+| Tuned Double DQN, seeds 42/43/44 | Final | 20/20, 20/20, 20/20 | 17.5, 16.65, 17.0 |
+
+- Conclusion: The two-drone failure was mainly caused by the default DQN
+  settings, not by the task or the observation. The changes were tested
+  together, so which settings mattered most is still open.
+
+```sh
+for seed in 42 43 44; do
+  .venv/bin/python train.py train --layout barrier-two-goals \
+    --drones 2 --request-pool 1 2 3 4 5 \
+    --action-mode compass --action-cost-mode uniform --action-masking \
+    --request-features --start-mode random --target-deliveries 3 \
+    --max-steps 500 --total-timesteps 1000000 --seed $seed --exploration-fraction 0.15 \
+    --net-arch 256 256 --double-dqn --learning-rate 2.5e-4 --lr-schedule linear \
+    --batch-size 128 --target-update-interval 2000 --learning-starts 20000 \
+    --eval-freq 10000 --record-every 25 \
+    --output-dir runs/two-drone-barrier-k3-tuned-s$seed &
+done
+wait
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs --reload_multifile true
+for seed in 42 43 44; do for model in best final; do
+  echo "seed $seed $model"
+  .venv/bin/python train.py evaluate runs/two-drone-barrier-k3-tuned-s$seed \
+    --model $model --episodes 20 --seed 100000 | grep -E "^Episode" | \
+    awk -F"'deliveries': " '/True/{s++} {split($2,a,","); d+=a[1]} END{print s+0"/20 success, mean deliveries "d/NR}'
+done; done
+```
+
+## Two-drone barrier K = 8 with tuned Double DQN
+
+- Question: Do the tuned settings that solved K = 3 also handle eight team
+  deliveries, where the drones must put boxes back and requests keep changing
+  during an episode?
+- Settings: Identical to the tuned K = 3 run (all five boxes, two active
+  requests, N = 500, 1,000,000 steps, seeds 42/43/44) except K = 8. The budget
+  stays at 1,000,000 so the learning-rate decay and exploration schedule match
+  the K = 3 run and the default-settings K = 8 run.
+- Baseline: The default-settings K = 8 run (`runs/two-drone-barrier-k8`, seed
+  42, 5 evaluation episodes) on the 20 fresh seeds: best checkpoint 0/20
+  reaching 8 and 1/20 reaching 3 deliveries, mean 1.0 deliveries; final
+  checkpoint 0/20 reaching 8 and 1/20 reaching 3, mean 1.35.
+- Report: successes (8 deliveries), episodes reaching at least 3, mean
+  deliveries and mean length on the 20 fresh seeds for best and final models.
+
+```sh
+for seed in 42 43 44; do
+  .venv/bin/python train.py train --layout barrier-two-goals \
+    --drones 2 --request-pool 1 2 3 4 5 \
+    --action-mode compass --action-cost-mode uniform --action-masking \
+    --request-features --start-mode random --target-deliveries 8 \
+    --max-steps 500 --total-timesteps 1000000 --seed $seed --exploration-fraction 0.15 \
+    --net-arch 256 256 --double-dqn --learning-rate 2.5e-4 --lr-schedule linear \
+    --batch-size 128 --target-update-interval 2000 --learning-starts 20000 \
+    --eval-freq 10000 --record-every 25 \
+    --output-dir runs/two-drone-barrier-k8-tuned-s$seed \
+    > runs/two-drone-barrier-k8-tuned-s$seed.log 2>&1 &
+done
+wait
+```
+
+```sh
+tail -f runs/two-drone-barrier-k8-tuned-s42.log
+.venv/bin/tensorboard --logdir runs
+for seed in 42 43 44; do for model in best final; do
+  printf "seed $seed $model: "
+  .venv/bin/python train.py evaluate runs/two-drone-barrier-k8-tuned-s$seed \
+    --model $model --episodes 20 --seed 100000 | grep -E "^Episode" | \
+    awk -F"'deliveries': " '/True/{s++} {split($2,a,","); d+=a[1]; if(a[1]>=3)t++} END{print s+0"/20 reach 8, "t+0"/20 reach 3, mean deliveries "d/NR}'
+done; done
+```
+
+- Result (20 fresh seeds 100000–100019):
+
+| Seed | Checkpoint | Reach 8 | Reach ≥ 3 | Mean deliveries | Mean length |
+|---|---|---:|---:|---:|---:|
+| 42 | Best | 19/20 | 20/20 | 7.95 | 93.7 |
+| 42 | Final | 20/20 | 20/20 | 8.00 | 72.8 |
+| 43 | Best | 19/20 | 20/20 | 7.95 | 104.7 |
+| 43 | Final | 4/20 | 20/20 | 6.90 | 452.4 |
+| 44 | Best | 17/20 | 20/20 | 7.65 | 130.8 |
+| 44 | Final | 10/20 | 20/20 | 7.45 | 367.8 |
+
+- Conclusion: The tuned settings take K = 8 from 0/20 to 55/60 successes with
+  the best checkpoints. Training was not fully stable at 1,000,000 steps:
+  two of the three final models often deliver most boxes and then get stuck
+  until the 500-step limit. Use the best checkpoint; a larger task should get
+  a larger budget.
+
+## 5×7 warehouse, two drones, K = 8
+
+- Layout `--layout warehouse-5x7` (top row first; `X` box, `.` aisle,
+  `g` delivery table):
+
+```text
+X.X.X
+.....
+XXXXX
+.....
+XXXXX
+.....
+g.g.g
+```
+
+- 13 boxes: three rear boxes (IDs 1–3) behind two full barrier rows (IDs
+  4–8 and 9–13), three delivery tables at the bottom. All 13 boxes are
+  requestable (no `--request-pool`). The flight level is empty, as before.
+- Question: Do the tuned settings scale from the 3×5 barrier (5 boxes,
+  2 tables) to a map 2.3 times larger with 13 boxes and longer routes?
+  This keeps two drones and two active requests, so only the map changes;
+  a third drone is the following step.
+- Settings: as the tuned K = 8 run, with these changes for the larger task:
+  2,000,000 training steps instead of 1,000,000 (K = 8 was not fully stable
+  at 1,000,000 on the small map); exploration fraction 0.1 (200,000 steps
+  instead of 150,000); evaluation every 20,000 steps to limit evaluation
+  time. Network, Double DQN, learning rate 2.5e-4 with linear decay,
+  batch 128, target update 2,000, 20,000 warm-up steps, N = 500 and seeds
+  42/43/44 unchanged.
+
+```sh
+for seed in 42 43 44; do
+  .venv/bin/python train.py train --layout warehouse-5x7 --drones 2 \
+    --action-mode compass --action-cost-mode uniform --action-masking \
+    --request-features --start-mode random --target-deliveries 8 \
+    --max-steps 500 --total-timesteps 2000000 --seed $seed --exploration-fraction 0.1 \
+    --net-arch 256 256 --double-dqn --learning-rate 2.5e-4 --lr-schedule linear \
+    --batch-size 128 --target-update-interval 2000 --learning-starts 20000 \
+    --eval-freq 20000 --record-every 25 \
+    --output-dir runs/warehouse-5x7-2drones-k8-s$seed \
+    > runs/warehouse-5x7-2drones-k8-s$seed.log 2>&1 &
+done
+wait
+```
+
+```sh
+for seed in 42 43 44; do for model in best final; do
+  printf "seed $seed $model: "
+  .venv/bin/python train.py evaluate runs/warehouse-5x7-2drones-k8-s$seed \
+    --model $model --episodes 20 --seed 100000 | grep -E "^Episode" | \
+    awk -F"'deliveries': " '/True/{s++} {split($2,a,","); d+=a[1]; if(a[1]>=3)t++} END{print s+0"/20 reach 8, "t+0"/20 reach 3, mean deliveries "d/NR}'
+done; done
+.venv/bin/python train.py evaluate runs/warehouse-5x7-2drones-k8-s42 \
+  --model best --episodes 1 --seed 100000 --render --delay 0.2 --trace
+```
+
+- Result: Failure on all three seeds. Evaluation success stayed at 0% for
+  the whole 2,000,000 steps; evaluation deliveries stayed between 0 and 1 per
+  episode (seed 42 peaked at 1.0, seed 43 at 0.75, seed 44 at 0.85) without
+  an upward trend after about 200,000 steps. During exploration the drones
+  made 0.5–2.5 deliveries per training episode, so rewards were reached,
+  but the greedy policy never improved on that. On the 20 fresh seeds the
+  best checkpoints averaged 0.55, 0.60 and 0.75 deliveries, with 0/20
+  episodes reaching three deliveries on every seed.
+- Interpretation: The settings that solved the 3×5 map do not scale to a map
+  with 2.3 times the cells, 13 boxes and roughly twice as long delivery
+  trips. With only a +10 reward at the end of each trip, the learning signal
+  is too sparse for the longer routes.
+
+## Planned: 5×7 warehouse, three drones
+
+- Run only after the two-drone 5×7 run works. Add a third drone and a third
+  active request (one per table): `--drones 3 --requests 3`. The centralized
+  DQN then scores 8³ = 512 joint actions instead of 64. If it fails, the
+  per-drone task assignment or a per-drone action split (VDN) are the next
+  changes. Proposed budget: 3,000,000 steps, exploration fraction 0.1, the
+  network enlarged to 512×512, other settings as the two-drone run.
+
+```sh
+for seed in 42 43 44; do
+  .venv/bin/python train.py train --layout warehouse-5x7 --drones 3 --requests 3 \
+    --action-mode compass --action-cost-mode uniform --action-masking \
+    --request-features --start-mode random --target-deliveries 8 \
+    --max-steps 500 --total-timesteps 3000000 --seed $seed --exploration-fraction 0.1 \
+    --net-arch 512 512 --double-dqn --learning-rate 2.5e-4 --lr-schedule linear \
+    --batch-size 128 --target-update-interval 2000 --learning-starts 20000 \
+    --eval-freq 20000 --record-every 25 \
+    --output-dir runs/warehouse-5x7-3drones-k8-s$seed \
+    > runs/warehouse-5x7-3drones-k8-s$seed.log 2>&1 &
+done
+wait
+```
+
 ## Template for the next run
 
 ```text

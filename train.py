@@ -25,7 +25,10 @@ DEMO_LAYOUTS = {
     "demo-5x5": ".....\n.X.X.\n.....\n.....\n..g..",
     "barrier": "X.X\n...\nXXX\n...\n.g.",
     "barrier-two-goals": "X.X\n...\nXXX\n...\ng.g",
+    # 13 boxes: three rear boxes behind two full barrier rows; three tables at the bottom.
+    "warehouse-5x7": "X.X.X\n.....\nXXXXX\n.....\nXXXXX\n.....\ng.g.g",
 }
+MULTI_REQUEST_LAYOUTS = ("tiny", "barrier-two-goals", "warehouse-5x7")
 
 
 class EpisodeStatistics(gym.Wrapper):
@@ -200,7 +203,9 @@ def parse_args():
     train.add_argument("--drones", type=int, choices=(1, 2, 3), default=1,
                        help="number of drones (default: 1)")
     train.add_argument("--layout", choices=("tiny", *DEMO_LAYOUTS), default="tiny",
-                       help="tiny and barrier-two-goals use two active requests on random starts")
+                       help="tiny, barrier-two-goals and warehouse-5x7 use two active requests on random starts")
+    train.add_argument("--requests", type=positive_int,
+                       help="active requests at a time (default: 2 on multi-request layouts, otherwise 1)")
     train.add_argument("--request-pool", type=positive_int, nargs="+",
                        help="limit requests to these box IDs on random starts")
     train.add_argument("--action-mode", choices=("rotation", "compass"), default="rotation",
@@ -224,7 +229,22 @@ def parse_args():
     train.add_argument("--max-steps", type=positive_int, default=500, help="N")
     train.add_argument("--seed", type=int, default=42)
     train.add_argument("--eval-freq", type=positive_int, default=10_000)
-    train.add_argument("--eval-episodes", type=positive_int, default=5)
+    train.add_argument("--eval-episodes", type=positive_int, default=20,
+                       help="fixed seeds per checkpoint evaluation; also selects best_model (default: 20)")
+    hyper = train.add_argument_group("DQN hyperparameters (defaults match Stable-Baselines3)")
+    hyper.add_argument("--net-arch", type=positive_int, nargs="+", default=[64, 64],
+                       help="hidden layer sizes of the Q-network (default: 64 64)")
+    hyper.add_argument("--learning-rate", type=float, default=1e-4)
+    hyper.add_argument("--lr-schedule", choices=("constant", "linear"), default="constant",
+                       help="linear decays the learning rate to zero by the end of training")
+    hyper.add_argument("--batch-size", type=positive_int, default=32)
+    hyper.add_argument("--buffer-size", type=positive_int, default=1_000_000)
+    hyper.add_argument("--learning-starts", type=int, default=100,
+                       help="random valid actions before the first update (default: 100)")
+    hyper.add_argument("--target-update-interval", type=positive_int, default=10_000,
+                       help="environment steps between target-network copies (default: 10000)")
+    hyper.add_argument("--double-dqn", action="store_true",
+                       help="select next actions with the online network (requires --action-masking)")
     train.add_argument("--record-every", type=positive_int,
                        help="record the first episode, first episode with a delivery, and every Nth episode")
     train.add_argument("--output-dir", type=Path, default=None)
@@ -251,13 +271,19 @@ def parse_args():
         sub.choices[args.command].error("--delay must be a finite, non-negative number")
     if args.command == "train":
         args.action_masking |= args.joint_action_masking
+        if args.double_dqn and not args.action_masking:
+            train.error("--double-dqn requires --action-masking")
+        if not 0 < args.learning_rate < float("inf"):
+            train.error("--learning-rate must be a positive number")
         loaded_start = args.start_mode != "random"
         if args.layout in DEMO_LAYOUTS and args.start_mode == "across-corridor":
             train.error(f"--layout {args.layout} has no suitable across-corridor starts")
         if loaded_start and args.request_pool is not None:
             train.error("--request-pool requires --start-mode random")
-        two_requests = not loaded_start and args.layout in ("tiny", "barrier-two-goals")
-        args.request_queue_size = 2 if two_requests else 1
+        two_requests = not loaded_start and args.layout in MULTI_REQUEST_LAYOUTS
+        if args.requests is not None and loaded_start:
+            train.error("--requests requires --start-mode random")
+        args.request_queue_size = args.requests or (2 if two_requests else 1)
         if args.target_deliveries is None:
             args.target_deliveries = 3 if two_requests else 1
         if loaded_start and (args.drones != 1 or args.target_deliveries != 1):
@@ -294,7 +320,16 @@ def training_config(args):
         "normalize_coordinates": args.normalize_coordinates,
         "task_target_features": args.task_target_features,
         "penalize_invalid_actions": not args.action_masking,
-        "algorithm": "Stable-Baselines3 masked DQN" if args.action_masking else "Stable-Baselines3 vanilla DQN",
+        "net_arch": args.net_arch,
+        "learning_rate": args.learning_rate,
+        "lr_schedule": args.lr_schedule,
+        "batch_size": args.batch_size,
+        "buffer_size": args.buffer_size,
+        "learning_starts": args.learning_starts,
+        "target_update_interval": args.target_update_interval,
+        "double_dqn": args.double_dqn,
+        "algorithm": ("Stable-Baselines3 masked " + ("Double DQN" if args.double_dqn else "DQN")
+                      if args.action_masking else "Stable-Baselines3 vanilla DQN"),
         "stable_baselines3_version": stable_baselines3.__version__,
         "torch_version": torch.__version__,
     }
@@ -318,7 +353,17 @@ def train(args):
             eval_envs[prefix] = eval_env
         algorithm = MaskedDQN if args.action_masking else DQN
         policy = MaskedDQNPolicy if args.action_masking else "MlpPolicy"
+        extra = {"double_q": True} if args.double_dqn else {}
+        rate = config["learning_rate"]
+        learning_rate = (lambda progress: progress * rate) if args.lr_schedule == "linear" else rate
         model = algorithm(policy, env, seed=args.seed, verbose=1,
+                          policy_kwargs={"net_arch": config["net_arch"]},
+                          learning_rate=learning_rate,
+                          batch_size=config["batch_size"],
+                          buffer_size=config["buffer_size"],
+                          learning_starts=config["learning_starts"],
+                          target_update_interval=config["target_update_interval"],
+                          **extra,
                           tensorboard_log=str(output_dir / "tensorboard"),
                           exploration_fraction=config["exploration_fraction"],
                           exploration_initial_eps=config["exploration_initial_eps"],

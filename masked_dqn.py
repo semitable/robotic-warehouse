@@ -1,6 +1,8 @@
 """Stable-Baselines3 DQN with state-dependent action masks for flat observations."""
 
 import numpy as np
+import torch as th
+import torch.nn.functional as F
 from stable_baselines3 import DQN
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 from stable_baselines3.dqn.policies import DQNPolicy, QNetwork
@@ -33,6 +35,40 @@ class MaskedDQNPolicy(DQNPolicy):
 
 
 class MaskedDQN(DQN):
+    """Masked DQN; ``double_q`` selects next actions with the online network (Double DQN)."""
+
+    def __init__(self, *args, double_q=False, **kwargs):
+        self.double_q = double_q
+        super().__init__(*args, **kwargs)
+
+    def train(self, gradient_steps, batch_size=100):
+        if not self.double_q:
+            return super().train(gradient_steps, batch_size)
+        # Same as DQN.train except for the Double DQN target.
+        self.policy.set_training_mode(True)
+        self._update_learning_rate(self.policy.optimizer)
+        losses = []
+        for _ in range(gradient_steps):
+            replay_data = self.replay_buffer.sample(batch_size, env=self._vec_normalize_env)
+            discounts = replay_data.discounts if replay_data.discounts is not None else self.gamma
+            with th.no_grad():
+                # The online network is masked, so the chosen next action is always valid.
+                next_actions = self.q_net(replay_data.next_observations).argmax(dim=1, keepdim=True)
+                next_q_values = th.gather(self.q_net_target(replay_data.next_observations),
+                                          dim=1, index=next_actions)
+                target_q_values = replay_data.rewards + (1 - replay_data.dones) * discounts * next_q_values
+            current_q_values = th.gather(self.q_net(replay_data.observations),
+                                         dim=1, index=replay_data.actions.long())
+            loss = F.smooth_l1_loss(current_q_values, target_q_values)
+            losses.append(loss.item())
+            self.policy.optimizer.zero_grad()
+            loss.backward()
+            th.nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
+            self.policy.optimizer.step()
+        self._n_updates += gradient_steps
+        self.logger.record("train/n_updates", self._n_updates, exclude="tensorboard")
+        self.logger.record("train/loss", np.mean(losses))
+
     def _sample_valid_actions(self, observation):
         n = self.action_space.n
         masks = np.asarray(observation[..., -n:], dtype=np.int8).reshape(-1, n)

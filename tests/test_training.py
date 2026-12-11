@@ -393,3 +393,47 @@ def test_masked_dqn_filters_warmup_exploration_and_next_state_values(tmp_path):
         assert int(action) == CompassAction.EAST.value
     finally:
         env.close()
+
+
+@pytest.mark.parametrize("drones, requests, joint_actions", [(2, None, 64), (3, 3, 512)])
+def test_5x7_warehouse_flies_a_rear_box_over_both_barriers(monkeypatch, drones, requests, joint_actions):
+    from rware.warehouse import CompassAction as A
+    from train import make_env, parse_args, training_config
+
+    argv = ["train.py", "train", "--layout", "warehouse-5x7", "--drones", str(drones),
+            "--action-mode", "compass", "--action-cost-mode", "uniform",
+            "--action-masking", "--request-features", "--target-deliveries", "8"]
+    if requests:
+        argv += ["--requests", str(requests)]
+    monkeypatch.setattr(sys, "argv", argv)
+    config = training_config(parse_args())
+    assert config["request_queue_size"] == (requests or 2)
+    env = make_env(config)
+    try:
+        observation, _ = env.reset(seed=42)
+        assert env.observation_space.contains(observation)
+        warehouse = env.unwrapped
+        assert warehouse.grid_size == (7, 5)
+        assert len(warehouse.shelfs) == 13
+        assert warehouse.goals == [(0, 6), (2, 6), (4, 6)]
+        assert env.action_space.n == joint_actions
+        assert len({box.id for box in warehouse.request_queue}) == config["request_queue_size"]
+
+        # Drone 1 picks up rear box 1 at (0, 0) and flies it to the table at (0, 6).
+        box = warehouse.shelfs[0]
+        warehouse.request_queue[0] = box
+        drone = warehouse.agents[0]
+        drone.x, drone.y, drone.z = box.x, box.y, 0
+        for index, other in enumerate(warehouse.agents[1:]):
+            other.x, other.y, other.z = 2 * (index + 1), 1, 0
+        warehouse._recalc_grid()
+        noop = [A.NOOP.value] * drones
+        for action in (A.TOGGLE_LOAD, A.SOUTH, A.ASCEND, A.SOUTH, A.SOUTH, A.SOUTH, A.SOUTH,
+                       A.DESCEND, A.SOUTH):
+            joint = env.env.agent_to_joint_action([action.value, *noop[1:]])
+            assert env.env.action_masks()[joint]
+            observation, reward, terminated, truncated, info = env.step(joint)
+        assert warehouse.deliveries_completed == 1 and (drone.x, drone.y) == (0, 6)
+        assert reward == pytest.approx(10 - 0.01 * drones)
+    finally:
+        env.close()
