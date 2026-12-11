@@ -6,6 +6,7 @@ import sys
 from argparse import Namespace
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 pytest.importorskip("stable_baselines3")
@@ -18,11 +19,12 @@ def test_training_and_saved_policy_evaluation(tmp_path):
     subprocess.run(
         [sys.executable, str(script), "train", "--output-dir", str(run_dir),
          "--total-timesteps", "120", "--max-steps", "4", "--eval-freq", "60",
-         "--eval-episodes", "2", "--exploration-fraction", "0.5"],
+         "--eval-episodes", "2", "--exploration-fraction", "0.5", "--normalize-coordinates"],
         check=True, capture_output=True, text=True,
     )
     settings = json.loads((run_dir / "config.json").read_text())
     assert settings["action_masking"] is False
+    assert settings["normalize_coordinates"] is True
     assert settings["env_id"] == "rware-tiny-1ag-v2"
     assert settings["request_queue_size"] == 2
     assert settings["target_deliveries"] == 3
@@ -46,6 +48,27 @@ def test_training_and_saved_policy_evaluation(tmp_path):
     assert "Episode 2 (seed 100001)" in result.stdout
     assert "step=1 actions=(" in result.stdout
     assert "positions=" in result.stdout
+
+
+def test_coordinate_normalization_changes_only_drone_and_box_xy():
+    from train import DEMO_LAYOUTS, make_env
+
+    config = {"env_id": "rware-tiny-2ag-v2", "layout": DEMO_LAYOUTS["barrier-two-goals"],
+              "target_deliveries": 3, "max_steps": 500, "action_mode": "compass",
+              "action_masking": True, "request_features": True, "task_target_features": True}
+    with make_env(config) as raw, make_env({**config, "normalize_coordinates": True}) as normalized:
+        original, _ = raw.reset(seed=42)
+        scaled, _ = normalized.reset(seed=42)
+        height, width = raw.unwrapped.grid_size
+        offset = 2 * height * width
+        expected = original.copy()
+        for entities, stride in ((raw.unwrapped.agents, 6), (raw.unwrapped.shelfs, 4)):
+            for entity in entities:
+                assert tuple(original[offset:offset + 2]) == (entity.x, entity.y)
+                expected[offset:offset + 2] = (entity.x / (width - 1), entity.y / (height - 1))
+                offset += stride
+        np.testing.assert_array_equal(scaled, expected)
+        assert normalized.observation_space.contains(scaled)
 
 
 def test_recorded_training_episodes_replay_seeded_and_unseeded_resets(tmp_path, capsys):
@@ -218,18 +241,22 @@ def test_barrier_demo_alternates_rear_boxes_and_delivers_by_flying():
         env.close()
 
 
-def test_two_drone_barrier_delivers_parallel_requests(monkeypatch):
+@pytest.mark.parametrize("joint_action_masking", [False, True])
+def test_two_drone_barrier_delivers_parallel_requests(monkeypatch, joint_action_masking):
     from rware.warehouse import CompassAction as A
     from train import make_env, parse_args, training_config
 
     monkeypatch.setattr(sys, "argv", [
         "train.py", "train", "--layout", "barrier-two-goals", "--drones", "2",
         "--request-pool", "1", "2", "3", "4", "5", "--action-mode", "compass",
-        "--action-cost-mode", "uniform", "--action-masking", "--request-features",
+        "--action-cost-mode", "uniform", "--request-features",
+        "--joint-action-masking" if joint_action_masking else "--action-masking",
     ])
     config = training_config(parse_args())
     assert config["request_queue_size"] == 2
     assert config["target_deliveries"] == 3
+    assert config["joint_action_masking"] is joint_action_masking
+    assert config["action_masking"] is True
     env = make_env(config)
     try:
         env.reset(seed=42)

@@ -88,6 +88,8 @@ def make_env(config, render_mode=None):
         make_run_env(config, render_mode), include_action_mask=config.get("action_masking", False),
         include_request_features=config.get("request_features", False),
         include_task_target_features=config.get("task_target_features", False),
+        normalize_coordinates=config.get("normalize_coordinates", False),
+        joint_action_masking=config.get("joint_action_masking", False),
     ))
 
 
@@ -207,8 +209,12 @@ def parse_args():
                        help="uniform charges a base cost of 0.01 for every action")
     train.add_argument("--action-masking", action="store_true",
                        help="mask invalid actions in DQN and disable the extra invalid-action penalty")
+    train.add_argument("--joint-action-masking", action="store_true",
+                       help="enable action masking and exclude simultaneous movement conflicts")
     train.add_argument("--request-features", action="store_true",
                        help="include the offset to the requested box and whether the drone carries it")
+    train.add_argument("--normalize-coordinates", action="store_true",
+                       help="scale absolute drone and box x/y positions to [0, 1] on each axis")
     train.add_argument("--task-target-features", action="store_true",
                        help="include the direction and phase for pickup, delivery, or unloading")
     train.add_argument("--start-mode", choices=start_modes, default="random",
@@ -244,6 +250,7 @@ def parse_args():
     if args.command in ("evaluate", "replay") and not 0 <= args.delay < float("inf"):
         sub.choices[args.command].error("--delay must be a finite, non-negative number")
     if args.command == "train":
+        args.action_masking |= args.joint_action_masking
         loaded_start = args.start_mode != "random"
         if args.layout in DEMO_LAYOUTS and args.start_mode == "across-corridor":
             train.error(f"--layout {args.layout} has no suitable across-corridor starts")
@@ -282,7 +289,9 @@ def training_config(args):
         "eval_start_modes": [args.start_mode, "random"] if args.start_mode != "random" else ["random"],
         "reward_type": "INDIVIDUAL (summed for the team)",
         "action_masking": args.action_masking,
+        "joint_action_masking": args.joint_action_masking,
         "request_features": args.request_features,
+        "normalize_coordinates": args.normalize_coordinates,
         "task_target_features": args.task_target_features,
         "penalize_invalid_actions": not args.action_masking,
         "algorithm": "Stable-Baselines3 masked DQN" if args.action_masking else "Stable-Baselines3 vanilla DQN",

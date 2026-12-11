@@ -679,6 +679,104 @@ To watch the successful training episode:
   --model best --episodes 1 --seed 100009 --render --delay 0.15 --trace
 ```
 
+## Two-drone barrier with normalized coordinates
+
+Repeat the two-drone barrier run with `--normalize-coordinates`. On the
+three-column, five-row map, both drones and all five boxes report `x / 2`
+and `y / 4`. This puts absolute positions on the same scale as the existing
+request offsets. Compare the best and final checkpoints on the same 20 seeds
+(100000–100019) used for the raw-coordinate run.
+
+| Coordinates | Checkpoint | Successes on 20 comparison seeds | Mean deliveries |
+|---|---|---:|---:|
+| Raw | Best at 975,000 steps | 3/20 | 1.55 |
+| Normalized | Best at 635,000 steps | 0/20 | 0.75 |
+| Raw | Final at 1,000,000 steps | 1/20 | 1.20 |
+| Normalized | Final at 1,000,000 steps | 0/20 | 1.05 |
+
+The normalized best checkpoint completed three deliveries on two of the five
+checkpoint-selection seeds. Neither normalized checkpoint completed three
+deliveries on the 20 comparison seeds. With training seed 42, raw coordinates
+gave better results on both measures.
+
+```sh
+.venv/bin/python train.py train --layout barrier-two-goals \
+  --drones 2 --request-pool 1 2 3 4 5 \
+  --action-mode compass --action-cost-mode uniform --action-masking \
+  --request-features --normalize-coordinates --start-mode random --target-deliveries 3 \
+  --max-steps 500 --total-timesteps 1000000 --seed 42 --exploration-fraction 0.02 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/two-drone-barrier-k3-normalized
+```
+
+## Planned two-drone barrier run with K = 8
+
+- Repeat the raw-coordinate two-drone run with a target of eight team
+  deliveries. Keep the two active requests, all five eligible boxes, the
+  500-step episode limit, and the 1,000,000-step training budget.
+- Evaluate the best checkpoint on the same 20 seeds (100000–100019).
+  Record mean deliveries and the fractions reaching at least 3 and at
+  least 8. The three-delivery threshold matches the earlier run.
+
+```sh
+.venv/bin/python train.py train --layout barrier-two-goals \
+  --drones 2 --request-pool 1 2 3 4 5 \
+  --action-mode compass --action-cost-mode uniform --action-masking \
+  --request-features --start-mode random --target-deliveries 8 \
+  --max-steps 500 --total-timesteps 1000000 --seed 42 --exploration-fraction 0.02 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/two-drone-barrier-k8
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/two-drone-barrier-k8/tensorboard
+.venv/bin/python train.py evaluate runs/two-drone-barrier-k8 \
+  --model best --episodes 20 --seed 100000
+.venv/bin/python train.py evaluate runs/two-drone-barrier-k8 \
+  --model best --episodes 1 --seed 100009 --render --delay 0.15 --trace
+```
+
+## Two-drone joint action masking run
+
+- Repeat the raw-coordinate K = 3 run with `--joint-action-masking`.
+  Filter action pairs that send both drones to the same position at the
+  same altitude, including moves into a drone that stays put, or that
+  make the drones swap positions. Allow a drone to follow another into a
+  cell it vacates. DQN still scores 64 joint actions.
+- On the five TensorBoard evaluation seeds, the best joint-mask checkpoint
+  (285,000 steps) averaged 2.2 deliveries and succeeded on 2/5. The last
+  scheduled evaluation averaged 1.6 deliveries and succeeded on 1/5.
+
+Both runs used training seed 42. The saved models were evaluated greedily on
+the same 20 fresh seeds (100000–100019).
+
+| Mask | Checkpoint | Successes | Mean deliveries |
+|---|---|---:|---:|
+| Per-drone | Best at 975,000 steps | 3/20 | 1.55 |
+| Joint | Best at 285,000 steps | 1/20 | 1.55 |
+| Per-drone | Final at 1,000,000 steps | 1/20 | 1.20 |
+| Joint | Final at 1,000,000 steps | 1/20 | 0.75 |
+
+With the joint mask, the best checkpoint finished exactly two deliveries in
+11 episodes, compared with 7 for the original mask. It reached the target in
+fewer episodes despite the same mean delivery count. Its successful episode
+on seed 100001 took 94 steps.
+
+```sh
+.venv/bin/python train.py train --layout barrier-two-goals \
+  --drones 2 --request-pool 1 2 3 4 5 \
+  --action-mode compass --action-cost-mode uniform --action-masking --joint-action-masking \
+  --request-features --start-mode random --target-deliveries 3 \
+  --max-steps 500 --total-timesteps 1000000 --seed 42 --exploration-fraction 0.02 \
+  --eval-freq 5000 --record-every 25 --output-dir runs/two-drone-barrier-k3-joint-mask
+```
+
+```sh
+.venv/bin/tensorboard --logdir runs/two-drone-barrier-k3-joint-mask/tensorboard
+.venv/bin/python train.py evaluate runs/two-drone-barrier-k3-joint-mask \
+  --model best --episodes 20 --seed 100000
+.venv/bin/python train.py evaluate runs/two-drone-barrier-k3-joint-mask \
+  --model best --episodes 1 --seed 100001 --render --delay 0.15 --trace
+```
+
 ## Template for the next run
 
 ```text

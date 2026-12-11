@@ -11,6 +11,39 @@ def make_env(reward_type=RewardType.INDIVIDUAL, **kwargs):
     return CentralizedWarehouse(env)
 
 
+@pytest.mark.parametrize("positions, actions, allowed", [
+    ([(0, 0, 0), (2, 0, 0)], (CompassAction.EAST, CompassAction.WEST), False),
+    ([(0, 0, 0), (1, 0, 0)], (CompassAction.EAST, CompassAction.NOOP), False),
+    ([(0, 0, 0), (1, 0, 0)], (CompassAction.EAST, CompassAction.WEST), False),
+    ([(0, 0, 0), (1, 0, 0)], (CompassAction.EAST, CompassAction.EAST), True),
+    ([(0, 0, 0), (2, 0, 1)], (CompassAction.EAST, CompassAction.WEST), True),
+    ([(1, 0, 0), (1, 0, 1)], (CompassAction.ASCEND, CompassAction.DESCEND), False),
+    ([(1, 0, 0), (0, 0, 1)], (CompassAction.ASCEND, CompassAction.EAST), False),
+], ids=["same destination", "stationary drone", "horizontal swap", "follow",
+        "separate altitudes", "vertical swap", "horizontal and vertical conflict"])
+def test_joint_action_mask_matches_movement_conflicts(positions, actions, allowed):
+    warehouse = Warehouse(3, 1, 1, 2, 0, 1, 1, 5, 20, RewardType.INDIVIDUAL,
+                          layout="....\n.XX.\n.gg.", action_mode="compass")
+    with CentralizedWarehouse(warehouse, include_action_mask=True, joint_action_masking=True) as env:
+        env.reset(seed=4)
+        for agent, position in zip(warehouse.agents, positions):
+            agent.x, agent.y, agent.z = position
+        warehouse._recalc_grid()
+
+        choices = tuple(action.value for action in actions)
+        per_agent = warehouse.get_action_masks()
+        assert all(per_agent[index, action] for index, action in enumerate(choices))
+        joint_action = env.agent_to_joint_action(choices)
+        mask = env.action_masks()
+        assert mask[0]  # both drones can wait
+        assert bool(mask[joint_action]) == allowed
+
+        observation, _, _, _, info = env.step(joint_action)
+        assert (not any(info["blocked_moves"])) == allowed
+        np.testing.assert_array_equal(info["agent_action_mask"], warehouse.get_action_masks())
+        np.testing.assert_array_equal(observation[-env.action_space.n:], info["action_mask"])
+
+
 def test_observation_contains_full_state_and_tracks_altitude():
     env = make_env()
     observation, _ = env.reset(seed=4)

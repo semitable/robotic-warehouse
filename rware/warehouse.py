@@ -882,9 +882,7 @@ class Warehouse(gym.Env):
         valid = np.ones(len(action_type), dtype=bool)
         shelf_here = self.grid[_LAYER_SHELFS, agent.y, agent.x]
 
-        horizontal_moves = (_COMPASS_DIRECTIONS.items() if action_type is CompassAction
-                            else ((Action.FORWARD, agent.dir),))
-        for action, direction in horizontal_moves:
+        for action, direction in self._horizontal_actions(agent):
             x, y = agent.forward_location(self.grid_size, direction)
             valid[action.value] = ((x, y) != (agent.x, agent.y)
                                    and not self._shelf_blocks_move(agent, x, y))
@@ -894,6 +892,26 @@ class Warehouse(gym.Env):
         valid[action_type.ASCEND.value] = agent.z == 0 and (not shelf_here or own_shelf)
         valid[action_type.DESCEND.value] = agent.z == 1 and not shelf_here
         return valid
+
+    def _horizontal_actions(self, agent):
+        if self.action_type is CompassAction:
+            return _COMPASS_DIRECTIONS.items()
+        return ((Action.FORWARD, agent.dir),)
+
+    def get_action_destinations(self) -> np.ndarray:
+        """Return (x, y, z) destinations indexed by agent and action.
+
+        Destinations describe intent before collision resolution. Use
+        get_action_masks() to exclude individually invalid actions.
+        """
+        positions = np.asarray([(a.x, a.y, a.z) for a in self.agents], dtype=np.intp)
+        destinations = np.repeat(positions.reshape(-1, 1, 3), len(self.action_type), axis=1)
+        destinations[:, self.action_type.ASCEND.value, 2] = 1
+        destinations[:, self.action_type.DESCEND.value, 2] = 0
+        for index, agent in enumerate(self.agents):
+            for action, direction in self._horizontal_actions(agent):
+                destinations[index, action.value, :2] = agent.forward_location(self.grid_size, direction)
+        return destinations
 
     def _can_toggle_load(self, agent):
         if agent.z != 0:

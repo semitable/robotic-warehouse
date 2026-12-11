@@ -1,4 +1,5 @@
 import math
+from itertools import combinations
 
 import gymnasium as gym
 import numpy as np
@@ -28,21 +29,25 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
     The joint action is the row-major index of the per-agent actions, so for
     two agents with seven actions each it is ``a0 * 7 + a1``.
     ``action_masks()`` and ``info["action_mask"]`` give the matching boolean
-    mask over joint actions. A joint action is valid when every agent's own
-    action is valid; conflicts between agents are resolved by the
-    environment.
+    mask over joint actions. By default it combines the per-agent masks.
+    With ``joint_action_masking``, it also excludes simultaneous actions
+    with a shared destination or a two-agent position swap.
 
-    Shelf IDs and agent IDs are one-based, as in RWARE. The wrapper requires
-    discrete, message-free actions and supports the original 2D RWARE as well
-    as the two-level version.
+    With normalize_coordinates enabled, absolute x/y positions are scaled to
+    [0, 1] along each map axis. Shelf IDs and agent IDs are one-based, as in
+    RWARE. The wrapper requires discrete, message-free actions and supports
+    the original 2D RWARE as well as the two-level version.
     """
 
     def __init__(self, env, include_layout: bool = True, include_action_mask: bool = False,
-                 include_request_features: bool = False, include_task_target_features: bool = False):
+                 include_request_features: bool = False, include_task_target_features: bool = False,
+                 normalize_coordinates: bool = False, joint_action_masking: bool = False):
         gym.utils.RecordConstructorArgs.__init__(
             self, include_layout=include_layout, include_action_mask=include_action_mask,
             include_request_features=include_request_features,
             include_task_target_features=include_task_target_features,
+            normalize_coordinates=normalize_coordinates,
+            joint_action_masking=joint_action_masking,
         )
         gym.Wrapper.__init__(self, env)
         warehouse = env.unwrapped
@@ -58,10 +63,16 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
         self.include_action_mask = include_action_mask
         self.include_request_features = include_request_features
         self.include_task_target_features = include_task_target_features
+        height, width = warehouse.grid_size
+        self._x_divisor = max(1, width - 1) if normalize_coordinates else 1
+        self._y_divisor = max(1, height - 1) if normalize_coordinates else 1
         if include_task_target_features:
             self._storage_cells = [(x, y) for y, x in np.argwhere(warehouse.highways == 0)]
         self._action_counts = tuple(int(space.n) for space in spaces.spaces)
         self.action_space = gym.spaces.Discrete(math.prod(self._action_counts))
+        self._joint_actions = None
+        if joint_action_masking and warehouse.n_agents > 1:
+            self._joint_actions = np.indices(self._action_counts).reshape(warehouse.n_agents, -1)
         self.reward_range = tuple(bound * warehouse.n_agents for bound in warehouse.reward_range)
         self._shelf_count = int(np.count_nonzero(warehouse.highways == 0))
         grid_cells = math.prod(warehouse.grid_size)
@@ -109,13 +120,14 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
             shelf_id = agent.carrying_shelf.id if agent.carrying_shelf else 0
             if shelf_id:
                 carriers[shelf_id] = agent.id
-            values.extend((agent.x, agent.y, getattr(agent, "z", 0), agent.dir.value,
+            values.extend((agent.x / self._x_divisor, agent.y / self._y_divisor,
+                           getattr(agent, "z", 0), agent.dir.value,
                            shelf_id, int(agent.has_delivered)))
 
         requests = {shelf.id for shelf in warehouse.request_queue}
         for shelf in sorted(warehouse.shelfs, key=lambda shelf: shelf.id):
-            values.extend((shelf.x, shelf.y, int(shelf.id in requests),
-                           carriers.get(shelf.id, 0)))
+            values.extend((shelf.x / self._x_divisor, shelf.y / self._y_divisor,
+                           int(shelf.id in requests), carriers.get(shelf.id, 0)))
 
         values.extend((warehouse._cur_steps if warehouse.max_steps else -1,
                        warehouse._cur_inactive_steps if warehouse.max_inactivity_steps else -1,
@@ -159,10 +171,22 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
 
     def action_masks(self) -> np.ndarray:
         """Boolean mask over joint actions, in the same order as the action index."""
-        per_agent = self.env.unwrapped.get_action_masks()
+        return self._joint_action_mask(self.env.unwrapped.get_action_masks())
+
+    def _joint_action_mask(self, per_agent) -> np.ndarray:
         joint = per_agent[0]
         for mask in per_agent[1:]:
             joint = np.logical_and.outer(joint, mask).ravel()
+        if self._joint_actions is not None:
+            warehouse = self.env.unwrapped
+            destinations = warehouse.get_action_destinations()
+            starts = destinations[:, warehouse.action_type.NOOP.value]
+            targets = destinations[np.arange(len(starts))[:, None], self._joint_actions]
+            for first, second in combinations(range(len(starts)), 2):
+                same_target = (targets[first] == targets[second]).all(axis=-1)
+                swap = ((targets[first] == starts[second]).all(axis=-1)
+                        & (targets[second] == starts[first]).all(axis=-1))
+                joint &= ~(same_target | swap)
         return joint
 
     def joint_to_agent_actions(self, action) -> tuple:
@@ -173,8 +197,11 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
 
     def _with_mask(self, info):
         info = dict(info)
-        info["agent_action_mask"] = info.get("action_mask", self.env.unwrapped.get_action_masks())
-        info["action_mask"] = self.action_masks()
+        per_agent = info.get("action_mask")
+        if per_agent is None:
+            per_agent = self.env.unwrapped.get_action_masks()
+        info["agent_action_mask"] = per_agent
+        info["action_mask"] = self._joint_action_mask(per_agent)
         return info
 
     def reset(self, **kwargs):
