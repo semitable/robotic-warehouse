@@ -1,6 +1,6 @@
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from enum import Enum
-from typing import List, Tuple, Optional, Dict
+from typing import List, Tuple, Optional, Dict, Sequence
 
 import gymnasium as gym
 from gymnasium.utils import seeding
@@ -12,6 +12,10 @@ _COLLISION_LAYERS = 2
 
 _LAYER_AGENTS = 0
 _LAYER_SHELFS = 1
+
+_DELIVERY_REWARD = 10.0
+_BLOCKED_MOVE_COST = 0.20
+_UNIFORM_ACTION_COST = 0.01
 
 
 class _VectorWriter:
@@ -34,6 +38,30 @@ class Action(Enum):
     LEFT = 2
     RIGHT = 3
     TOGGLE_LOAD = 4
+    ASCEND = 5
+    DESCEND = 6
+
+
+class CompassAction(Enum):
+    NOOP = 0
+    NORTH = 1
+    SOUTH = 2
+    WEST = 3
+    EAST = 4
+    TOGGLE_LOAD = 5
+    ASCEND = 6
+    DESCEND = 7
+
+
+_ACTION_COSTS = {
+    Action.NOOP: 0.01,
+    Action.FORWARD: 0.05,
+    Action.LEFT: 0.01,
+    Action.RIGHT: 0.01,
+    Action.TOGGLE_LOAD: 0.01,
+    Action.ASCEND: 0.15,
+    Action.DESCEND: 0.15,
+}
 
 
 class Direction(Enum):
@@ -41,6 +69,16 @@ class Direction(Enum):
     DOWN = 1
     LEFT = 2
     RIGHT = 3
+
+
+_CLOCKWISE_DIRECTIONS = (Direction.UP, Direction.RIGHT, Direction.DOWN, Direction.LEFT)
+_DIRECTION_OFFSETS = ((0, -1), (1, 0), (0, 1), (-1, 0))
+_COMPASS_DIRECTIONS = {
+    CompassAction.NORTH: Direction.UP,
+    CompassAction.SOUTH: Direction.DOWN,
+    CompassAction.WEST: Direction.LEFT,
+    CompassAction.EAST: Direction.RIGHT,
+}
 
 
 class RewardType(Enum):
@@ -86,6 +124,7 @@ class Agent(Entity):
         Agent.counter += 1
         super().__init__(Agent.counter, x, y)
         self.dir = dir_
+        self.z = 0
         self.message = np.zeros(msg_bits)
         self.req_action: Optional[Action] = None
         self.carrying_shelf: Optional[Shelf] = None
@@ -99,28 +138,21 @@ class Agent(Entity):
         else:
             return (_LAYER_AGENTS,)
 
-    def req_location(self, grid_size) -> Tuple[int, int]:
+    def req_location(self, grid_size, move_direction=None) -> Tuple[int, int]:
         if self.req_action != Action.FORWARD:
             return self.x, self.y
-        elif self.dir == Direction.UP:
-            return self.x, max(0, self.y - 1)
-        elif self.dir == Direction.DOWN:
-            return self.x, min(grid_size[0] - 1, self.y + 1)
-        elif self.dir == Direction.LEFT:
-            return max(0, self.x - 1), self.y
-        elif self.dir == Direction.RIGHT:
-            return min(grid_size[1] - 1, self.x + 1), self.y
+        return self.forward_location(grid_size, move_direction or self.dir)
 
-        raise ValueError(
-            f"Direction is {self.dir}. Should be one of {[v for v in Direction]}"
-        )
+    def forward_location(self, grid_size, direction) -> Tuple[int, int]:
+        dx, dy = _DIRECTION_OFFSETS[_CLOCKWISE_DIRECTIONS.index(direction)]
+        return (min(max(self.x + dx, 0), grid_size[1] - 1),
+                min(max(self.y + dy, 0), grid_size[0] - 1))
 
     def req_direction(self) -> Direction:
-        wraplist = [Direction.UP, Direction.RIGHT, Direction.DOWN, Direction.LEFT]
         if self.req_action == Action.RIGHT:
-            return wraplist[(wraplist.index(self.dir) + 1) % len(wraplist)]
+            return _CLOCKWISE_DIRECTIONS[(_CLOCKWISE_DIRECTIONS.index(self.dir) + 1) % 4]
         elif self.req_action == Action.LEFT:
-            return wraplist[(wraplist.index(self.dir) - 1) % len(wraplist)]
+            return _CLOCKWISE_DIRECTIONS[(_CLOCKWISE_DIRECTIONS.index(self.dir) - 1) % 4]
         else:
             return self.dir
 
@@ -167,6 +199,15 @@ class Warehouse(gym.Env):
         image_observation_directional: bool = True,
         normalised_coordinates: bool = False,
         render_mode: str = "human",
+        target_deliveries: Optional[int] = None,
+        easy_start: bool = False,
+        adjacent_start: bool = False,
+        straight_start_steps: Optional[int] = None,
+        across_corridor_start: bool = False,
+        action_mode: str = "rotation",
+        action_cost_mode: str = "standard",
+        penalize_invalid_actions: bool = True,
+        request_pool: Optional[Sequence[int]] = None,
     ):
         """The robotic warehouse environment
 
@@ -230,6 +271,20 @@ class Warehouse(gym.Env):
         :param normalised_coordinates: Specifies whether absolute coordinates should be normalised
             with respect to total warehouse size
         :type normalised_coordinates: bool
+        :param target_deliveries: Number of deliveries needed to complete the task;
+            None leaves the delivery objective open-ended.
+        :param easy_start: Start one drone at the requested shelf's storage
+            cell, already carrying it three to six ground actions from a goal.
+        :param adjacent_start: Start one loaded drone next to and facing a goal.
+        :param straight_start_steps: Start one loaded drone this many forward
+            moves from a goal, facing it on a clear aisle.
+        :param across_corridor_start: Start one loaded drone across the aisle
+            from the requested shelf, facing its former storage cell.
+        :param action_mode: Use rotation and forward actions or direct compass moves.
+        :param action_cost_mode: Uniform costs charge each action 0.01, plus
+            0.20 for a blocked movement or an invalid load/unload attempt.
+        :param penalize_invalid_actions: Charge the extra penalty for rejected actions.
+        :param request_pool: Box IDs eligible for requests on random starts.
         """
 
         self.goals: List[Tuple[int, int]] = []
@@ -239,20 +294,68 @@ class Warehouse(gym.Env):
         else:
             self._make_layout_from_str(layout)
 
+        if adjacent_start:
+            if straight_start_steps is not None:
+                raise ValueError("Choose either adjacent_start or straight_start_steps")
+            straight_start_steps = 1
+        if straight_start_steps is not None and (type(straight_start_steps) is not int
+                                                 or straight_start_steps < 1):
+            raise ValueError("straight_start_steps must be a positive integer")
+        straight_start = straight_start_steps is not None
+        self._relocate_requested_shelf = straight_start or across_corridor_start
+        self._corridor_shelf_cells = {}
+        self._delivery_starts = []
+        if sum((easy_start, straight_start, across_corridor_start)) > 1:
+            raise ValueError("Choose only one loaded start mode")
+        if easy_start or self._relocate_requested_shelf:
+            if n_agents != 1 or request_queue_size < 1:
+                raise ValueError("Delivery starts require one drone and at least one request")
+            if across_corridor_start:
+                self._corridor_shelf_cells = self._find_across_corridor_starts()
+                self._delivery_starts = list(self._corridor_shelf_cells)
+                if not self._delivery_starts:
+                    raise ValueError("Across-corridor starts need a clear aisle opposite a shelf near a goal")
+            elif easy_start:
+                self._delivery_starts = self._find_easy_starts()
+                if not self._delivery_starts:
+                    raise ValueError("easy_start requires a shelf 3–6 ground actions from a goal")
+            else:
+                self._delivery_starts = self._find_straight_starts(straight_start_steps)
+                if not self._delivery_starts or not (self.highways == 0).any():
+                    raise ValueError("A straight start requires a shelf and a clear aisle to a goal")
+
         self.n_agents = n_agents
         self.msg_bits = msg_bits
         self.sensor_range = sensor_range
         self.max_inactivity_steps: Optional[int] = max_inactivity_steps
         self.reward_type = reward_type
-        self.reward_range = (0, 1)
+        if action_cost_mode not in ("standard", "uniform"):
+            raise ValueError(f"Unknown action cost mode: {action_cost_mode!r}")
+        self.action_cost_mode = action_cost_mode
+        self._action_costs = (dict.fromkeys(_ACTION_COSTS, _UNIFORM_ACTION_COST)
+                              if action_cost_mode == "uniform" else _ACTION_COSTS)
+        self._invalid_action_penalty = _BLOCKED_MOVE_COST if penalize_invalid_actions else 0.0
+        self.reward_range = (
+            -(max(self._action_costs.values()) + self._invalid_action_penalty),
+            _DELIVERY_REWARD * len(self.goals) + _DELIVERY_REWARD / 2,
+        )
 
         self._cur_inactive_steps = None
         self._cur_steps = 0
         self.max_steps = max_steps
+        if target_deliveries is not None and (isinstance(target_deliveries, bool) or
+                                              not isinstance(target_deliveries, int) or
+                                              target_deliveries <= 0):
+            raise ValueError("target_deliveries must be a positive integer or None")
+        self.target_deliveries = target_deliveries
+        self.deliveries_completed = 0
 
         self.normalised_coordinates = normalised_coordinates
 
-        sa_action_space = [len(Action), *msg_bits * (2,)]
+        if action_mode not in ("rotation", "compass"):
+            raise ValueError(f"Unknown action mode: {action_mode!r}")
+        self.action_type = CompassAction if action_mode == "compass" else Action
+        sa_action_space = [len(self.action_type), *msg_bits * (2,)]
         if len(sa_action_space) == 1:
             sa_action_space = gym.spaces.Discrete(sa_action_space[0])
         else:
@@ -260,6 +363,18 @@ class Warehouse(gym.Env):
         self.action_space = gym.spaces.Tuple(tuple(n_agents * [sa_action_space]))
 
         self.request_queue_size = request_queue_size
+        self.request_pool = tuple(request_pool) if request_pool is not None else None
+        if self.request_pool is not None:
+            if self._delivery_starts:
+                raise ValueError("A restricted request pool requires random starts")
+            shelf_count = np.count_nonzero(self.highways == 0)
+            if any(isinstance(box_id, bool) or not isinstance(box_id, (int, np.integer))
+                   or not 1 <= box_id <= shelf_count for box_id in self.request_pool):
+                raise ValueError(f"Request pool box IDs must be between 1 and {shelf_count}")
+            if len(set(self.request_pool)) != len(self.request_pool):
+                raise ValueError("Request pool box IDs must be distinct")
+            if len(self.request_pool) <= request_queue_size:
+                raise ValueError("The request pool must have more boxes than the active request queue")
         self.request_queue = []
 
         self.agents: List[Agent] = []
@@ -549,13 +664,13 @@ class Warehouse(gym.Env):
                     layer = np.zeros(self.grid_size, dtype=np.float32)
                     for ag in self.agents:
                         agent_direction = ag.dir.value + 1
-                        layer[ag.x, ag.y] = float(agent_direction)
+                        layer[ag.y, ag.x] = float(agent_direction)
                     # print("AGENT DIRECTIONS LAYER")
                 elif layer_type == ImageLayer.AGENT_LOAD:
                     layer = np.zeros(self.grid_size, dtype=np.float32)
                     for ag in self.agents:
                         if ag.carrying_shelf is not None:
-                            layer[ag.x, ag.y] = 1.0
+                            layer[ag.y, ag.x] = 1.0
                     # print("AGENT LOAD LAYER")
                 elif layer_type == ImageLayer.GOALS:
                     layer = np.zeros(self.grid_size, dtype=np.float32)
@@ -744,17 +859,147 @@ class Warehouse(gym.Env):
             return self._get_default_obs(agent)
 
     def _get_info(self):
-        return {}
+        return {"action_mask": self.get_action_masks()}
+
+    def get_action_masks(self) -> np.ndarray:
+        """Return a boolean mask of shape (n_agents, n_actions).
+
+        An action is marked invalid when the current state alone already
+        guarantees that it has no effect: moving off the grid, entering a
+        stationary container while loaded at ground level, loading or
+        unloading where it is not allowed, ascending under a container or at
+        flight level, and descending onto a container or at ground level.
+        Conflicts with other drones depend on their simultaneous actions, so
+        they are resolved in ``step`` and are not masked.
+        """
+        masks = np.ones((len(self.agents), len(self.action_type)), dtype=bool)
+        for index, agent in enumerate(self.agents):
+            masks[index] = self._valid_actions(agent)
+        return masks
+
+    def _valid_actions(self, agent: Agent) -> np.ndarray:
+        action_type = self.action_type
+        valid = np.ones(len(action_type), dtype=bool)
+        shelf_here = self.grid[_LAYER_SHELFS, agent.y, agent.x]
+
+        for action, direction in self._horizontal_actions(agent):
+            x, y = agent.forward_location(self.grid_size, direction)
+            valid[action.value] = ((x, y) != (agent.x, agent.y)
+                                   and not self._shelf_blocks_move(agent, x, y))
+
+        valid[action_type.TOGGLE_LOAD.value] = self._can_toggle_load(agent)
+        own_shelf = agent.carrying_shelf is not None and shelf_here == agent.carrying_shelf.id
+        valid[action_type.ASCEND.value] = agent.z == 0 and (not shelf_here or own_shelf)
+        valid[action_type.DESCEND.value] = agent.z == 1 and not shelf_here
+        return valid
+
+    def _horizontal_actions(self, agent):
+        if self.action_type is CompassAction:
+            return _COMPASS_DIRECTIONS.items()
+        return ((Action.FORWARD, agent.dir),)
+
+    def get_action_destinations(self) -> np.ndarray:
+        """Return (x, y, z) destinations indexed by agent and action.
+
+        Destinations describe intent before collision resolution. Use
+        get_action_masks() to exclude individually invalid actions.
+        """
+        positions = np.asarray([(a.x, a.y, a.z) for a in self.agents], dtype=np.intp)
+        destinations = np.repeat(positions.reshape(-1, 1, 3), len(self.action_type), axis=1)
+        destinations[:, self.action_type.ASCEND.value, 2] = 1
+        destinations[:, self.action_type.DESCEND.value, 2] = 0
+        for index, agent in enumerate(self.agents):
+            for action, direction in self._horizontal_actions(agent):
+                destinations[index, action.value, :2] = agent.forward_location(self.grid_size, direction)
+        return destinations
+
+    def _can_toggle_load(self, agent):
+        if agent.z != 0:
+            return False
+        if agent.carrying_shelf:
+            return not self._is_highway(agent.x, agent.y)
+        return bool(self.grid[_LAYER_SHELFS, agent.y, agent.x])
+
+    def _shelf_blocks_move(self, agent, x, y):
+        if not agent.carrying_shelf or agent.z != 0 or not self.grid[_LAYER_SHELFS, y, x]:
+            return False
+        occupant = self.grid[_LAYER_AGENTS, y, x]
+        return not (occupant and self.agents[occupant - 1].carrying_shelf)
 
     def _recalc_grid(self):
         self.grid[:] = 0
+        elevated_shelves = {a.carrying_shelf for a in self.agents if a.z == 1 and a.carrying_shelf}
         for s in self.shelfs:
-            self.grid[_LAYER_SHELFS, s.y, s.x] = s.id
+            if s not in elevated_shelves:
+                self.grid[_LAYER_SHELFS, s.y, s.x] = s.id
 
+        self.agent_grid = np.zeros((2, *self.grid_size), dtype=np.int32)
         for a in self.agents:
-            self.grid[_LAYER_AGENTS, a.y, a.x] = a.id
+            self.agent_grid[a.z, a.y, a.x] = a.id
+        self.grid[_LAYER_AGENTS] = self.agent_grid[0]
+
+    def _find_straight_starts(self, steps):
+        """Find aisle cells exactly `steps` forward moves from their first goal."""
+        height, width = self.grid_size
+        starts = []
+        for goal_x, goal_y in self.goals:
+            for heading, (dx, dy) in zip(_CLOCKWISE_DIRECTIONS, _DIRECTION_OFFSETS):
+                x, y = goal_x, goal_y
+                for _ in range(steps):
+                    x, y = x - dx, y - dy
+                    if (not (0 <= x < width and 0 <= y < height)
+                            or not self._is_highway(x, y) or (x, y) in self.goals):
+                        break
+                else:
+                    starts.append((x, y, heading))
+        return starts
+
+    def _find_across_corridor_starts(self):
+        """Pair each loaded pose with its original shelf cell across the aisle."""
+        _, width = self.grid_size
+        starts = {}
+        for x, y, goal_heading in self._find_straight_starts(2):
+            if goal_heading not in (Direction.UP, Direction.DOWN):
+                continue
+            for dx, heading in ((-1, Direction.LEFT), (1, Direction.RIGHT)):
+                shelf_x = x + 2 * dx
+                if (0 <= shelf_x < width and self._is_highway(x + dx, y)
+                        and (x + dx, y) not in self.goals and not self._is_highway(shelf_x, y)):
+                    starts[x, y, heading] = (shelf_x, y)
+        return starts
+
+    def _find_easy_starts(self):
+        """Find storage poses 3–6 ground actions from the nearest goal."""
+        distances = {(x, y, heading): 0 for x, y in self.goals for heading in range(4)}
+        queue = deque(distances)
+        height, width = self.grid_size
+        starts = []
+        while queue:
+            x, y, heading = pose = queue.popleft()
+            distance = distances[pose]
+            if 3 <= distance <= 6 and not self._is_highway(x, y):
+                starts.append((x, y, _CLOCKWISE_DIRECTIONS[heading]))
+            if distance == 6:
+                continue
+
+            # Search backwards from each goal. A loaded drone can turn on its
+            # own shelf but can only move forward into an empty aisle cell.
+            previous_poses = [(x, y, (heading - 1) % 4), (x, y, (heading + 1) % 4)]
+            if self._is_highway(x, y):
+                dx, dy = _DIRECTION_OFFSETS[heading]
+                px, py = x - dx, y - dy
+                if 0 <= px < width and 0 <= py < height:
+                    previous_poses.append((px, py, heading))
+            for previous in previous_poses:
+                if previous not in distances:
+                    distances[previous] = distance + 1
+                    queue.append(previous)
+        return starts
 
     def reset(self, seed=None, options=None):
+        requested_box_id = (options or {}).get("requested_box_id")
+        if requested_box_id is not None and (self._delivery_starts or self.request_queue_size != 1):
+            raise ValueError("Choosing the first requested box requires random starts and one active request")
         if seed is not None:
             # setting seed
             super().reset(seed=seed, options=options)
@@ -763,6 +1008,7 @@ class Warehouse(gym.Env):
         Agent.counter = 0
         self._cur_inactive_steps = 0
         self._cur_steps = 0
+        self.deliveries_completed = 0
 
         # n_xshelf = (self.grid_size[1] - 1) // 3
         # n_yshelf = (self.grid_size[0] - 2) // 9
@@ -776,6 +1022,8 @@ class Warehouse(gym.Env):
             )
             if not self._is_highway(x, y)
         ]
+        self._requestable_shelves = (self.shelfs if self.request_pool is None
+                                     else [self.shelfs[box_id - 1] for box_id in self.request_pool])
 
         # spawn agents at random locations
         agent_locs = self.np_random.choice(
@@ -791,14 +1039,41 @@ class Warehouse(gym.Env):
             for y, x, dir_ in zip(*agent_locs, agent_dirs)
         ]
 
-        self._recalc_grid()
-
-        self.request_queue = list(
-            self.np_random.choice(
-                self.shelfs, size=self.request_queue_size, replace=False
+        if self._delivery_starts:
+            agent = self.agents[0]
+            agent.x, agent.y, agent.dir = self._delivery_starts[
+                self.np_random.integers(len(self._delivery_starts))
+            ]
+            if self._corridor_shelf_cells:
+                shelf_cell = self._corridor_shelf_cells[agent.x, agent.y, agent.dir]
+                first = next(s for s in self.shelfs if (s.x, s.y) == shelf_cell)
+            elif self._relocate_requested_shelf:
+                first = self.np_random.choice(self.shelfs)
+            else:
+                first = next(s for s in self.shelfs if (s.x, s.y) == (agent.x, agent.y))
+            first.x, first.y = agent.x, agent.y
+            agent.carrying_shelf = first
+            self.request_queue = [first]
+            if self.request_queue_size > 1:
+                others = [s for s in self.shelfs if s is not first]
+                self.request_queue.extend(self.np_random.choice(
+                    others, size=self.request_queue_size - 1, replace=False
+                ))
+        else:
+            self.request_queue = list(
+                self.np_random.choice(
+                    self._requestable_shelves, size=self.request_queue_size, replace=False
+                )
             )
-        )
+            if requested_box_id is not None:
+                if (isinstance(requested_box_id, bool) or not isinstance(requested_box_id, (int, np.integer))
+                        or not 1 <= requested_box_id <= len(self.shelfs)):
+                    raise ValueError(f"Requested box ID must be between 1 and {len(self.shelfs)}")
+                if self.request_pool is not None and requested_box_id not in self.request_pool:
+                    raise ValueError(f"Box {requested_box_id} is outside the request pool")
+                self.request_queue = [self.shelfs[requested_box_id - 1]]
 
+        self._recalc_grid()
         return tuple([self._make_obs(agent) for agent in self.agents]), self._get_info()
 
     def step(
@@ -806,12 +1081,22 @@ class Warehouse(gym.Env):
     ) -> Tuple[List[np.ndarray], List[float], bool, bool, Dict]:
         assert len(actions) == len(self.agents)
 
+        move_directions = []
         for agent, action in zip(self.agents, actions):
             if self.msg_bits > 0:
-                agent.req_action = Action(action[0])
+                choice = self.action_type(action[0])
                 agent.message[:] = action[1:]
             else:
-                agent.req_action = Action(action)
+                choice = self.action_type(action)
+            direction = _COMPASS_DIRECTIONS.get(choice)
+            move_directions.append(direction)
+            agent.req_action = Action.FORWARD if direction is not None else Action[choice.name]
+
+        attempted_actions = [agent.req_action for agent in self.agents]
+        initial_positions = [(agent.x, agent.y, agent.z) for agent in self.agents]
+        invalid_loads = [self.action_cost_mode == "uniform" and action == Action.TOGGLE_LOAD
+                         and not self._can_toggle_load(agent)
+                         for agent, action in zip(self.agents, attempted_actions)]
 
         # # stationary agents will certainly stay where they are
         # stationary_agents = [agent for agent in self.agents if agent.action != Action.FORWARD]
@@ -822,20 +1107,23 @@ class Warehouse(gym.Env):
 
         G = nx.DiGraph()
 
-        for agent in self.agents:
-            start = agent.x, agent.y
-            target = agent.req_location(self.grid_size)
+        for agent, direction in zip(self.agents, move_directions):
+            start = agent.x, agent.y, agent.z
+            target_x, target_y = agent.req_location(self.grid_size, direction)
+            target_z = agent.z
+            if agent.req_action == Action.ASCEND and agent.z == 0:
+                shelf_id = self.grid[_LAYER_SHELFS, agent.y, agent.x]
+                if not shelf_id or (agent.carrying_shelf and shelf_id == agent.carrying_shelf.id):
+                    target_z = 1
+            elif agent.req_action == Action.DESCEND and agent.z == 1:
+                if not self.grid[_LAYER_SHELFS, agent.y, agent.x]:
+                    target_z = 0
+            target = target_x, target_y, target_z
 
             if (
-                agent.carrying_shelf
+                agent.req_action == Action.FORWARD
                 and start != target
-                and self.grid[_LAYER_SHELFS, target[1], target[0]]
-                and not (
-                    self.grid[_LAYER_AGENTS, target[1], target[0]]
-                    and self.agents[
-                        self.grid[_LAYER_AGENTS, target[1], target[0]] - 1
-                    ].carrying_shelf
-                )
+                and self._shelf_blocks_move(agent, target_x, target_y)
             ):
                 # there's a standing shelf at the target location
                 # our agent is carrying a shelf so there's no way
@@ -858,13 +1146,13 @@ class Warehouse(gym.Env):
                     continue
                 for edge in cycle:
                     start_node = edge[0]
-                    agent_id = self.grid[_LAYER_AGENTS, start_node[1], start_node[0]]
+                    agent_id = self.agent_grid[start_node[2], start_node[1], start_node[0]]
                     if agent_id > 0:
                         commited_agents.add(agent_id)
             except nx.NetworkXNoCycle:
                 longest_path = nx.algorithms.dag_longest_path(comp)
-                for x, y in longest_path:
-                    agent_id = self.grid[_LAYER_AGENTS, y, x]
+                for x, y, z in longest_path:
+                    agent_id = self.agent_grid[z, y, x]
                     if agent_id:
                         commited_agents.add(agent_id)
 
@@ -872,35 +1160,45 @@ class Warehouse(gym.Env):
         failed_agents = set(self.agents) - commited_agents
 
         for agent in failed_agents:
-            assert agent.req_action == Action.FORWARD
+            assert agent.req_action in (Action.FORWARD, Action.ASCEND, Action.DESCEND)
             agent.req_action = Action.NOOP
 
         rewards = np.zeros(self.n_agents)
 
-        for agent in self.agents:
+        for agent, direction in zip(self.agents, move_directions):
             agent.prev_x, agent.prev_y = agent.x, agent.y
 
             if agent.req_action == Action.FORWARD:
-                agent.x, agent.y = agent.req_location(self.grid_size)
+                agent.x, agent.y = agent.req_location(self.grid_size, direction)
+                if direction is not None and (agent.x, agent.y) != (agent.prev_x, agent.prev_y):
+                    agent.dir = direction
                 if agent.carrying_shelf:
                     agent.carrying_shelf.x, agent.carrying_shelf.y = agent.x, agent.y
+            elif agent.req_action == Action.ASCEND and agent.z == 0:
+                shelf_id = self.grid[_LAYER_SHELFS, agent.y, agent.x]
+                if not shelf_id or (agent.carrying_shelf and shelf_id == agent.carrying_shelf.id):
+                    agent.z = 1
+            elif agent.req_action == Action.DESCEND and agent.z == 1:
+                if not self.grid[_LAYER_SHELFS, agent.y, agent.x]:
+                    agent.z = 0
             elif agent.req_action in [Action.LEFT, Action.RIGHT]:
                 agent.dir = agent.req_direction()
-            elif agent.req_action == Action.TOGGLE_LOAD and not agent.carrying_shelf:
+            elif agent.req_action == Action.TOGGLE_LOAD and agent.z == 0 and not agent.carrying_shelf:
                 shelf_id = self.grid[_LAYER_SHELFS, agent.y, agent.x]
                 if shelf_id:
                     agent.carrying_shelf = self.shelfs[shelf_id - 1]
-            elif agent.req_action == Action.TOGGLE_LOAD and agent.carrying_shelf:
+            elif agent.req_action == Action.TOGGLE_LOAD and agent.z == 0 and agent.carrying_shelf:
                 if not self._is_highway(agent.x, agent.y):
                     agent.carrying_shelf = None
                     if agent.has_delivered and self.reward_type == RewardType.TWO_STAGE:
-                        rewards[agent.id - 1] += 0.5
+                        rewards[agent.id - 1] += _DELIVERY_REWARD / 2
 
                     agent.has_delivered = False
 
         self._recalc_grid()
 
         shelf_delivered = False
+        deliveries_this_step = 0
         for y, x in self.goals:
             shelf_id = self.grid[_LAYER_SHELFS, x, y]
             if not shelf_id:
@@ -911,20 +1209,40 @@ class Warehouse(gym.Env):
                 continue
             # a shelf was successfully delived.
             shelf_delivered = True
+            self.deliveries_completed += 1
+            deliveries_this_step += 1
             # remove from queue and replace it
-            candidates = [s for s in self.shelfs if s not in self.request_queue]
+            # carried containers are excluded: a drone holding one on a goal would
+            # otherwise be paid for a delivery it never made
+            carried = {a.carrying_shelf for a in self.agents if a.carrying_shelf}
+            candidates = [s for s in self._requestable_shelves
+                          if s not in self.request_queue and s not in carried]
+            if not candidates:
+                # tiny custom layouts: fall back to the previous candidate set
+                candidates = [s for s in self._requestable_shelves if s not in self.request_queue]
             new_request = self.np_random.choice(candidates)
             self.request_queue[self.request_queue.index(shelf)] = new_request
             # also reward the agents
             if self.reward_type == RewardType.GLOBAL:
-                rewards += 1
+                rewards += _DELIVERY_REWARD
             elif self.reward_type == RewardType.INDIVIDUAL:
                 agent_id = self.grid[_LAYER_AGENTS, x, y]
-                rewards[agent_id - 1] += 1
+                rewards[agent_id - 1] += _DELIVERY_REWARD
             elif self.reward_type == RewardType.TWO_STAGE:
                 agent_id = self.grid[_LAYER_AGENTS, x, y]
                 self.agents[agent_id - 1].has_delivered = True
-                rewards[agent_id - 1] += 0.5
+                rewards[agent_id - 1] += _DELIVERY_REWARD / 2
+
+        blocked_moves = []
+        for index, (agent, action, start) in enumerate(
+            zip(self.agents, attempted_actions, initial_positions)
+        ):
+            blocked = (action in (Action.FORWARD, Action.ASCEND, Action.DESCEND)
+                       and (agent.x, agent.y, agent.z) == start)
+            blocked_moves.append(blocked)
+            rewards[index] -= self._action_costs[action]
+            if blocked or invalid_loads[index]:
+                rewards[index] -= self._invalid_action_penalty
 
         if shelf_delivered:
             self._cur_inactive_steps = 0
@@ -932,18 +1250,23 @@ class Warehouse(gym.Env):
             self._cur_inactive_steps += 1
         self._cur_steps += 1
 
-        if (
+        terminated = bool(
+            self.target_deliveries is not None
+            and self.deliveries_completed >= self.target_deliveries
+        )
+        truncated = bool((
             self.max_inactivity_steps
             and self._cur_inactive_steps >= self.max_inactivity_steps
-        ) or (self.max_steps and self._cur_steps >= self.max_steps):
-            done = True
-        else:
-            done = False
-        truncated = False
+        ) or (self.max_steps and self._cur_steps >= self.max_steps))
 
         new_obs = tuple([self._make_obs(agent) for agent in self.agents])
         info = self._get_info()
-        return new_obs, list(rewards), done, truncated, info
+        info["blocked_moves"] = tuple(blocked_moves)
+        info["shared_delivery_reward"] = (
+            _DELIVERY_REWARD * deliveries_this_step
+            if self.reward_type == RewardType.GLOBAL else 0.0
+        )
+        return new_obs, list(rewards), terminated, truncated, info
 
     def render(self):
         if not self.renderer:
@@ -1000,12 +1323,12 @@ class Warehouse(gym.Env):
                     layer = np.zeros(self.grid_size, dtype=np.float32)
                     for ag in self.agents:
                         agent_direction = ag.dir.value + 1
-                        layer[ag.x, ag.y] = float(agent_direction)
+                        layer[ag.y, ag.x] = float(agent_direction)
                 elif layer_type == ImageLayer.AGENT_LOAD:
                     layer = np.zeros(self.grid_size, dtype=np.float32)
                     for ag in self.agents:
                         if ag.carrying_shelf is not None:
-                            layer[ag.x, ag.y] = 1.0
+                            layer[ag.y, ag.x] = 1.0
                 elif layer_type == ImageLayer.GOALS:
                     layer = np.zeros(self.grid_size, dtype=np.float32)
                     for goal_y, goal_x in self.goals:

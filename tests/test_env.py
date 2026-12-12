@@ -34,7 +34,8 @@ def env_0():
 
     env.agents[0].carrying_shelf = env.shelfs[0]
 
-    env.request_queue[0] = env.shelfs[0]
+    other_requests = [shelf for shelf in env.request_queue if shelf is not env.shelfs[0]]
+    env.request_queue = [env.shelfs[0]] + other_requests[: env.request_queue_size - 1]
     env._recalc_grid()
     return env
 
@@ -338,8 +339,8 @@ def test_inactivity_0(env_0):
     for i in range(9):
         _, _, done, _, _ = env.step([Action.NOOP])
         assert not done
-    _, _, done, _, _ = env.step([Action.NOOP])
-    assert done
+    _, _, done, truncated, _ = env.step([Action.NOOP])
+    assert not done and truncated
 
 
 def test_inactivity_1(env_0):
@@ -355,16 +356,16 @@ def test_inactivity_1(env_0):
         _,
         _,
     ) = env.step([Action.FORWARD])
-    assert reward[0] == pytest.approx(1.0)
+    assert reward[0] == pytest.approx(9.95)
     for i in range(9):
         _, _, done, _, _ = env.step([Action.NOOP])
         assert not done
 
-    _, _, done, _, _ = env.step([Action.NOOP])
-    assert done
+    _, _, done, truncated, _ = env.step([Action.NOOP])
+    assert not done and truncated
 
 
-@pytest.mark.parametrize("time_limit,", [1, 100, 200])
+@pytest.mark.parametrize("time_limit", [1, 100, 200])
 def test_time_limit(time_limit):
     env = Warehouse(
         shelf_columns=1,
@@ -384,8 +385,8 @@ def test_time_limit(time_limit):
         _, _, done, _, _ = env.step(env.action_space.sample())
         assert not done
 
-    _, _, done, _, _ = env.step(env.action_space.sample())
-    assert done
+    _, _, done, truncated, _ = env.step(env.action_space.sample())
+    assert not done and truncated
 
 
 def test_inactivity_2(env_0):
@@ -393,14 +394,14 @@ def test_inactivity_2(env_0):
     for i in range(9):
         _, _, done, _, _ = env.step([Action.NOOP])
         assert not done
-    _, _, done, _, _ = env.step([Action.NOOP])
-    assert done
+    _, _, done, truncated, _ = env.step([Action.NOOP])
+    assert not done and truncated
     env.reset()
     for i in range(9):
         _, _, done, _, _ = env.step([Action.NOOP])
         assert not done
-    _, _, done, _, _ = env.step([Action.NOOP])
-    assert done
+    _, _, done, truncated, _ = env.step([Action.NOOP])
+    assert not done and truncated
 
 
 def test_fast_obs_0():

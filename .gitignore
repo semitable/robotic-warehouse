@@ -246,3 +246,12 @@ $RECYCLE.BIN/
 *.lnk
 
 # End of https://www.gitignore.io/api/linux,python,windows,pycharm+all,visualstudiocode
+
+# Custom rules
+.venv/
+required_changes_to_env.md
+# Keep each run's configuration, but ignore generated models and logs.
+/runs/*
+!/runs/*/
+/runs/*/*
+!/runs/*/config.json
