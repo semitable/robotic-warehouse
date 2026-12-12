@@ -1286,6 +1286,30 @@ Observations:
   (A1, A2, A4) are within seed noise. The large drops (A0, A3, B1, B2, B3) are
   consistent across all three seeds.
 
+### Hypotheses and results
+
+The hypotheses were written down before the runs started. The reference
+(tuned) result is 300/300 success, first 100% at 450–540k steps, 82% stable,
+and 16.9 steps per success.
+
+| Ablation | Change from tuned | Hypothesis (before the run) | Final success | First 100% (k steps) | Stable | Steps per success | Held? | Why |
+|---|---|---|---:|---|---:|---:|---|---|
+| A0 | all DQN settings back to default | fails like the earlier default run (3/20, one seed) | 6/300 | never | n/a | 66 | **Yes** | fails on all three seeds; confirms that the defaults caused the two-drone failure |
+| A1 | network 256×256 → 64×64 | too small for 64 joint actions | 299/300 | 450–790 | 75% | 22 | **No** | about as good as tuned; a 64×64 network is enough |
+| A2 | Double DQN → plain DQN | overestimated values cause a collapse at the end of training | 300/300 | 640–720 | 85% | 18 | **No** | no collapse (stability as high as tuned); only learns about 150k steps later |
+| A3 | target update 2,000 → 10,000 steps | slow targets give slow, unstable learning | 75/300 | 440–450 | 4% | 227 | **Partly** | unstable: yes, the strongest effect of all, and the final models collapse. Slow: no, it reaches 100% as early as tuned |
+| A4 | lr 2.5e-4 decaying → 1e-4 constant | the decay stabilizes the end of training | 298/300 | 440–450 | 66% | 19 | **Partly** | the final result is the same, but there are more dips after the first 100% (66% instead of 82%); a small effect |
+| A5 | batch 128 → 32 | noisier gradients | 283/300 | 740–940 | 20% | 51 | **Yes** | slowest to learn, rarely stays at 100%, three times longer routes |
+| A6 | exploration 15% / 20k warm-up → 2% / 100 | too little exploration for 64 actions | 289/300 | 410, 750, never | 63% | 29 | **Partly** | two seeds are fine, and one seed never reaches 100% (89/100); seed-dependent |
+| B1 | no action masking | still needed with tuned DQN | 27/300 | never | n/a | 42 | **Yes** | tuning cannot replace masking |
+| B2 | no request features | still needed with tuned DQN | 131/300 | never | n/a | 88 | **Yes** | about 2 of 3 deliveries; the drones do not know which box is wanted |
+| B3 | compass → rotation actions | none written down (implicitly: compass still needed) | 222/300 | never | n/a | 103 | **Yes** | mostly works, but never reaches 100% and takes six times longer routes |
+
+In total, 5 hypotheses held, 3 held partly and 2 did not hold. The two that did
+not hold are network size (A1) and Double DQN (A2), the two changes that sound
+most important. Here they hardly matter. The plain target update interval
+matters much more.
+
 ## Template for the next run
 
 ```text
