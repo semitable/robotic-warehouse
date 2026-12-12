@@ -14,9 +14,9 @@ import torch
 from stable_baselines3 import DQN
 from stable_baselines3.common.callbacks import BaseCallback
 
-from masked_dqn import MaskedDQN, MaskedDQNPolicy
+from masked_dqn import DoubleDQN, MaskedDQN, MaskedDQNPolicy
 from rware.utils.run_env import make_run_env
-from rware.utils.wrappers import CentralizedWarehouse
+from rware.utils.wrappers import CentralizedWarehouse, PotentialShaping
 
 
 DEMO_LAYOUT = "X.X\n...\n.g."
@@ -244,7 +244,12 @@ def parse_args():
     hyper.add_argument("--target-update-interval", type=positive_int, default=10_000,
                        help="environment steps between target-network copies (default: 10000)")
     hyper.add_argument("--double-dqn", action="store_true",
-                       help="select next actions with the online network (requires --action-masking)")
+                       help="select next actions with the online network")
+    hyper.add_argument("--gamma", type=float, default=0.99, help="discount factor (default: 0.99)")
+    train.add_argument("--reward-shaping", action="store_true",
+                       help="add potential-based shaping toward each drone's task target (training only)")
+    train.add_argument("--shaping-scale", type=float, default=0.1,
+                       help="shaping reward per cell of remaining task distance (default: 0.1)")
     train.add_argument("--record-every", type=positive_int,
                        help="record the first episode, first episode with a delivery, and every Nth episode")
     train.add_argument("--output-dir", type=Path, default=None)
@@ -255,6 +260,9 @@ def parse_args():
                           help="override the start mode saved in the run configuration")
     evaluate.add_argument("--episodes", type=positive_int, default=5)
     evaluate.add_argument("--seed", type=int, default=100_000)
+    evaluate.add_argument("--summary", action="store_true",
+                          help="print only success rate, mean deliveries and mean steps of successful "
+                               "episodes (also for the first 20 seeds when running more)")
     evaluate.add_argument("--request-boxes", type=positive_int, nargs="+",
                           help="evaluate each box ID as the initial request on the same seeds")
     replay = sub.add_parser("replay", help="list or play recorded training episodes")
@@ -271,8 +279,10 @@ def parse_args():
         sub.choices[args.command].error("--delay must be a finite, non-negative number")
     if args.command == "train":
         args.action_masking |= args.joint_action_masking
-        if args.double_dqn and not args.action_masking:
-            train.error("--double-dqn requires --action-masking")
+        if not 0 < args.gamma <= 1:
+            train.error("--gamma must be greater than 0 and at most 1")
+        if not 0 < args.shaping_scale < float("inf"):
+            train.error("--shaping-scale must be a positive number")
         if not 0 < args.learning_rate < float("inf"):
             train.error("--learning-rate must be a positive number")
         loaded_start = args.start_mode != "random"
@@ -328,8 +338,11 @@ def training_config(args):
         "learning_starts": args.learning_starts,
         "target_update_interval": args.target_update_interval,
         "double_dqn": args.double_dqn,
-        "algorithm": ("Stable-Baselines3 masked " + ("Double DQN" if args.double_dqn else "DQN")
-                      if args.action_masking else "Stable-Baselines3 vanilla DQN"),
+        "gamma": args.gamma,
+        "reward_shaping": args.reward_shaping,
+        "shaping_scale": args.shaping_scale if args.reward_shaping else None,
+        "algorithm": ("Stable-Baselines3 " + ("masked " if args.action_masking else "")
+                      + ("Double DQN" if args.double_dqn else "DQN")),
         "stable_baselines3_version": stable_baselines3.__version__,
         "torch_version": torch.__version__,
     }
@@ -343,6 +356,9 @@ def train(args):
     with ExitStack() as envs:
         env = make_env(config)
         envs.callback(env.close)
+        if args.reward_shaping:
+            # Training only: evaluation keeps the unshaped reward for comparison.
+            env = PotentialShaping(env, gamma=config["gamma"], scale=config["shaping_scale"])
         if args.record_every is not None:
             env = TrainingRecorder(env, output_dir / "training_episodes.jsonl", args.record_every)
         eval_envs = {}
@@ -351,7 +367,7 @@ def train(args):
             eval_env = make_env({**config, "start_mode": mode})
             envs.callback(eval_env.close)
             eval_envs[prefix] = eval_env
-        algorithm = MaskedDQN if args.action_masking else DQN
+        algorithm = MaskedDQN if args.action_masking else DoubleDQN if args.double_dqn else DQN
         policy = MaskedDQNPolicy if args.action_masking else "MlpPolicy"
         extra = {"double_q": True} if args.double_dqn else {}
         rate = config["learning_rate"]
@@ -363,6 +379,7 @@ def train(args):
                           buffer_size=config["buffer_size"],
                           learning_starts=config["learning_starts"],
                           target_update_interval=config["target_update_interval"],
+                          gamma=config["gamma"],
                           **extra,
                           tensorboard_log=str(output_dir / "tensorboard"),
                           exploration_fraction=config["exploration_fraction"],
@@ -376,6 +393,25 @@ def train(args):
         print(f"Saved final model to {output_dir / 'final_model.zip'}")
 
 
+def summarize(results):
+    """Success rate, mean deliveries and mean length of successful episodes."""
+    successes = [r for r in results if r["success"]]
+    return {
+        "episodes": len(results),
+        "success_rate": len(successes) / len(results),
+        "mean_deliveries": float(np.mean([r["deliveries"] for r in results])),
+        "mean_success_steps": float(np.mean([r["length"] for r in successes])) if successes else None,
+    }
+
+
+def format_summary(summary):
+    steps = summary["mean_success_steps"]
+    return (f"{summary['episodes']} episodes: success {summary['success_rate']:.0%} "
+            f"({round(summary['success_rate'] * summary['episodes'])}/{summary['episodes']}), "
+            f"mean deliveries {summary['mean_deliveries']:.2f}, "
+            f"mean steps of successful episodes {'n/a' if steps is None else f'{steps:.1f}'}")
+
+
 def evaluate(args):
     config = json.loads((args.run_dir / "config.json").read_text(encoding="utf-8"))
     if args.start_mode is not None:
@@ -383,7 +419,8 @@ def evaluate(args):
     if args.request_boxes and (config.get("start_mode", "random") != "random"
                                or config.get("request_queue_size", 2) != 1):
         raise SystemExit("--request-boxes requires random starts and one active request.")
-    algorithm = MaskedDQN if config.get("action_masking", False) else DQN
+    algorithm = (MaskedDQN if config.get("action_masking", False)
+                 else DoubleDQN if config.get("double_dqn", False) else DQN)
     model = algorithm.load(args.run_dir / f"{args.model}_model.zip")
     env = make_env(config, render_mode="human" if args.render else None)
     try:
@@ -392,11 +429,19 @@ def evaluate(args):
             for i in range(args.episodes):
                 seed = args.seed + i
                 label = f"seed {seed}" if box_id is None else f"seed {seed}, initial request box {box_id}"
-                print(f"Starting episode {i + 1} ({label})", flush=True)
+                if not args.summary:
+                    print(f"Starting episode {i + 1} ({label})", flush=True)
                 result = run_episode(model, env, seed, args.render, args.delay,
-                                     log_every=1 if args.trace else 25, requested_box_id=box_id)
-                print(f"Episode {i + 1} ({label}): {result}", flush=True)
+                                     log_every=0 if args.summary else 1 if args.trace else 25,
+                                     requested_box_id=box_id)
+                if not args.summary:
+                    print(f"Episode {i + 1} ({label}): {result}", flush=True)
                 results.append(result)
+            if args.summary:
+                prefix = "" if box_id is None else f"Initial request box {box_id}: "
+                print(f"{prefix}{format_summary(summarize(results))}", flush=True)
+                if len(results) > 20:
+                    print(f"{prefix}first {format_summary(summarize(results[:20]))}", flush=True)
             if box_id is not None:
                 successes = sum(result["success"] for result in results)
                 print(f"Initial request box {box_id}: {successes}/{args.episodes} successful episodes",

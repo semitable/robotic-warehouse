@@ -974,6 +974,104 @@ done; done
   trips. With only a +10 reward at the end of each trip, the learning signal
   is too sparse for the longer routes.
 
+## Potential-based reward shaping
+
+- Question: Does a dense, policy-preserving shaping reward fix the sparse
+  learning signal that made the 5×7 map fail?
+- Shaping (`--reward-shaping`, wrapper `PotentialShaping`, training
+  environment only): each step adds F = γ·Φ(s') − Φ(s) with γ = 0.99 and
+  Φ(s) = −0.1 · Σ remaining task distance over the drones (Ng et al., 1999:
+  this does not change the optimal policy, and loops cannot be exploited).
+  Remaining distance is Manhattan distance in x/y; altitude is ignored
+  because the flight level is open:
+  - empty drone: to its requested box plus from that box to the nearest
+    table (so picking up the box does not lower Φ). Requests not already
+    carried are assigned to the empty drones with the smallest total
+    distance, so two drones are not both rewarded for the same box;
+  - carrying a requested box: to the nearest table;
+  - carrying any other box: to the nearest free storage cell.
+  Φ = 0 on terminal (successful) states. Evaluation, `best_model.zip`
+  selection and all reported rewards stay unshaped, so results remain
+  comparable with the runs above.
+- Known side effect: when a drone's task changes after a delivery or after
+  putting a box away, Φ drops once by 0.1 per cell to the next target
+  (about −1 at most here, against +10 for a delivery).
+
+### Check on the 3×5 barrier map (K = 8)
+
+- Setting: the tuned K = 8 run with shaping, seed 42, 300,000 steps.
+  Exploration fraction 0.5 keeps the 150,000-step exploration of the
+  1,000,000-step reference; the learning rate decays over 300,000 steps
+  instead of 1,000,000, so the comparison is only approximate.
+- Reference (unshaped, seed 42) evaluation deliveries: 0.7 at 50,000,
+  0.85 at 100,000, 0.95 at 150,000, 1.35 at 200,000, 2.1 at 250,000 and
+  2.2 at 300,000 steps; 0% success throughout.
+- Pass criterion: shaping does not learn slower than the reference.
+- Result: Passed. Evaluation deliveries were 1.0 at 150,000, 1.45 at
+  200,000, 2.35 at 250,000 and 2.95 at 300,000 steps, at or above the
+  reference at every comparison point (2.95 vs 2.2 at 300,000). On the 20
+  fresh seeds the final model averaged 2.75 deliveries (11/20 reaching 3,
+  0/20 reaching 8) and the best model 2.45 (8/20 reaching 3, 1/20
+  reaching 8). The check was too short for full K = 8 success, which the
+  unshaped run first reached much later.
+
+```sh
+.venv/bin/python train.py train --layout barrier-two-goals \
+  --drones 2 --request-pool 1 2 3 4 5 \
+  --action-mode compass --action-cost-mode uniform --action-masking \
+  --request-features --start-mode random --target-deliveries 8 \
+  --max-steps 500 --total-timesteps 300000 --seed 42 --exploration-fraction 0.5 \
+  --net-arch 256 256 --double-dqn --learning-rate 2.5e-4 --lr-schedule linear \
+  --batch-size 128 --target-update-interval 2000 --learning-starts 20000 \
+  --eval-freq 10000 --reward-shaping --shaping-scale 0.1 \
+  --output-dir runs/two-drone-barrier-k8-shaped-check-s42
+```
+
+### 5×7 warehouse with shaping (two drones, K = 8)
+
+- Settings identical to the failed 5×7 run; the only change is
+  `--reward-shaping --shaping-scale 0.1`. Three seeds, 2,000,000 steps.
+
+```sh
+for seed in 42 43 44; do
+  .venv/bin/python train.py train --layout warehouse-5x7 --drones 2 \
+    --action-mode compass --action-cost-mode uniform --action-masking \
+    --request-features --start-mode random --target-deliveries 8 \
+    --max-steps 500 --total-timesteps 2000000 --seed $seed --exploration-fraction 0.1 \
+    --net-arch 256 256 --double-dqn --learning-rate 2.5e-4 --lr-schedule linear \
+    --batch-size 128 --target-update-interval 2000 --learning-starts 20000 \
+    --eval-freq 20000 --record-every 25 --reward-shaping --shaping-scale 0.1 \
+    --output-dir runs/warehouse-5x7-2drones-k8-shaped-s$seed \
+    > runs/warehouse-5x7-2drones-k8-shaped-s$seed.log 2>&1 &
+done
+wait
+```
+
+- Result: Stopped early at about 1,100,000 of 2,000,000 steps, because
+  evaluation deliveries had not improved for several hundred thousand
+  steps and two seeds were getting worse. Every evaluation episode ran to
+  the 500-step limit; no seed reached eight deliveries at any checkpoint.
+  No `final_model.zip` exists for these runs.
+
+| Seed | Best checkpoint | Peak eval deliveries | Fresh seeds: mean deliveries | Reach ≥ 3 | Reach 8 | Unshaped best, fresh mean |
+|---|---|---:|---:|---:|---:|---:|
+| 42 | 460,000 | 1.05 | 0.50 | 0/20 | 0/20 | 0.55 |
+| 43 | 600,000 | 1.95 | 1.20 | 2/20 | 0/20 | 0.60 |
+| 44 | 220,000 | 0.75 | 0.70 | 1/20 | 0/20 | 0.75 |
+
+- Training reward (shaped) for seeds 42 and 44 fell after about 400,000
+  steps (seed 42 from 8.0 to −1.7), long after exploration had ended at
+  200,000, so the greedy policies got worse during training rather than
+  just learning slowly.
+- Conclusion: Shaping helped only partly. Seed 43 doubled its fresh-seed
+  deliveries (1.20 vs 0.60) and was the only seed to complete three
+  deliveries; seeds 42 and 44 matched the unshaped run. The 5×7 map
+  remains a failure case. Since denser rewards alone did not fix it, the
+  remaining limit is more likely the centralized DQN itself: one network
+  scoring 64 joint actions over a much larger state (13 boxes, 35 cells).
+  Next steps would be per-drone value decomposition (VDN) or a shared
+  per-drone network with 8 actions, not more training.
+
 ## Planned: 5×7 warehouse, three drones
 
 - Run only after the two-drone 5×7 run works. Add a third drone and a third
@@ -997,6 +1095,196 @@ for seed in 42 43 44; do
 done
 wait
 ```
+
+## One drone, all five boxes, three seeds (comparison baseline)
+
+- Question: How reliable is the one-drone barrier result across seeds?
+  This is the one-drone DQN reference for the comparison with REINFORCE.
+- Settings: identical to "Barrier run with all five boxes" (default DQN
+  settings, 1,000,000 steps, K = 3, one request, layout `barrier` with one
+  table), but trained with seeds 42, 43 and 44 under the evaluation protocol
+  above: 20 checkpoint evaluation episodes, evaluated every 10,000 steps
+  instead of 5 episodes every 5,000. The original seed-42 run is kept as it is.
+
+```sh
+for seed in 42 43 44; do
+  .venv/bin/python train.py train --layout barrier --request-pool 1 2 3 4 5 \
+    --action-mode compass --action-cost-mode uniform --action-masking \
+    --request-features --drones 1 --start-mode random --target-deliveries 3 \
+    --max-steps 500 --total-timesteps 1000000 --seed $seed --exploration-fraction 0.02 \
+    --eval-freq 10000 --record-every 25 \
+    --output-dir runs/one-drone-barrier-all-boxes-k3-s$seed \
+    > runs/one-drone-barrier-all-boxes-k3-s$seed.log 2>&1 &
+done
+wait
+```
+
+- Result (20 fresh seeds 100000–100019):
+
+| Seed | Best checkpoint | Best: successes | Best: mean length | Final: successes | Final: mean deliveries |
+|---|---|---:|---:|---:|---:|
+| 42 | 940,000 | 20/20 | 52.5 | 6/20 | 2.10 |
+| 43 | 970,000 | 12/20 | 268.3 | 12/20 | 2.40 |
+| 44 | 990,000 | 20/20 | 92.6 | 18/20 | 2.90 |
+| Total | | **52/60** | | **36/60** | |
+
+- Conclusion: The one-drone result depends on the seed. Two of three seeds
+  reach 20/20 with the best checkpoint; seed 43 never reached 100% on its
+  checkpoint seeds and gets 12/20. All best checkpoints come from the last
+  60,000 steps, so the default-settings runs were still learning (or
+  unstable) at 1,000,000 steps. The final models are clearly weaker
+  (36/60), the same late-training instability seen in the two-drone runs
+  before tuning. With the tuned settings, two drones reached 60/60 — the
+  one-drone runs here use the untuned defaults, so the difference comes
+  from the DQN settings, not from the number of drones.
+
+## Settings for comparing with REINFORCE
+
+To compare another algorithm with these DQN results, keep per comparison:
+the environment from the run's `config.json` (layout, drones, K, N = 500,
+request queue size, request pool 1–5, compass actions, uniform costs,
++10 delivery reward, random starts), the same observation features and
+action masking (or state the difference), the 1,000,000-step training
+budget, three training seeds, and evaluation on seeds 100000–100019
+(20 episodes, greedy actions, unshaped success rate and mean deliveries).
+
+| Comparison | DQN runs | Layout | Requests |
+|---|---|---|---:|
+| 1 drone, K = 3 | `one-drone-barrier-all-boxes-k3-s42/43/44` (default DQN settings) | `barrier` (1 table) | 1 |
+| 2 drones, K = 3 | `two-drone-barrier-k3-tuned-s42/43/44` | `barrier-two-goals` (2 tables) | 2 |
+| 2 drones, K = 8 | `two-drone-barrier-k8-tuned-s42/43/44` | `barrier-two-goals` (2 tables) | 2 |
+
+## Comparison with REINFORCE (K = 3, 100 evaluation seeds)
+
+- Agreed protocol with the REINFORCE runs: same environments as below, K = 3,
+  1,000,000 training steps, seeds 42/43/44, greedy evaluation on seeds
+  100000–100099 (100 episodes, no forced first box), reporting success rate,
+  mean deliveries and mean steps of successful episodes. The first 20 seeds
+  (100000–100019) are reported too, for comparison with the rest of this log.
+- Main comparison uses the **final 1,000,000-step models**: `best_model.zip`
+  is chosen with extra evaluation episodes during training, which REINFORCE
+  does not get. Best checkpoints are reported separately.
+- All DQN runs use the tuned settings (256×256 network, Double DQN, learning
+  rate 2.5e-4 with linear decay, batch 128, target update 2,000, 20,000
+  warm-up steps, 15% exploration). One drone is retrained with these
+  settings (`one-drone-barrier-k3-tuned-s42/43/44`); the default-settings
+  one-drone runs above are not used here. Two drones reuse
+  `two-drone-barrier-k3-tuned-s42/43/44`.
+- Mean deliveries can be slightly above 3: both drones may deliver on the
+  same final step.
+
+```sh
+.venv/bin/python train.py evaluate runs/<run> --model final --episodes 100 --seed 100000 --summary
+```
+
+One drone (`barrier`, one request):
+
+| Seed | Final: success (100) | Final: mean deliveries | Final: steps of successes | Best: success (100) | Best: steps of successes |
+|---|---:|---:|---:|---:|---:|
+| 42 | 100/100 | 3.00 | 34.9 | 100/100 | 38.9 |
+| 43 | 100/100 | 3.00 | 34.9 | 100/100 | 35.0 |
+| 44 | 100/100 | 3.00 | 34.9 | 100/100 | 34.9 |
+| All | **300/300** | 3.00 | 34.9 | **300/300** | 36.3 |
+
+With the tuned settings one drone is solved on every seed (the default
+settings gave 36/60 final models on 20 seeds). All three final models take
+the same 34.9 steps on average, which suggests they converged to the same
+(near-shortest) routes. Two drones need about half as many steps (16.9),
+so the second drone roughly halves the time for three deliveries.
+
+Two drones (`barrier-two-goals`, two requests):
+
+| Seed | Final: success (100) | Final: mean deliveries | Final: steps of successes | Best: success (100) | Best: steps of successes |
+|---|---:|---:|---:|---:|---:|
+| 42 | 100/100 | 3.00 | 17.5 | 100/100 | 19.1 |
+| 43 | 100/100 | 3.02 | 16.6 | 100/100 | 16.5 |
+| 44 | 100/100 | 3.02 | 16.6 | 100/100 | 18.0 |
+| All | **300/300** | 3.01 | 16.9 | **300/300** | 17.9 |
+
+On the first 20 seeds every model also succeeded 20/20.
+
+## Ablation: which tuning change fixed two drones?
+
+- Question: The tuned settings changed seven DQN settings at once. Which of
+  them are needed, and are the environment design choices (action masking,
+  request features, compass actions) still needed with a tuned DQN?
+- Setup: Leave one out from the tuned two-drone K = 3 run (barrier-two-goals,
+  1,000,000 steps, seeds 42/43/44). The unchanged tuned runs
+  (`two-drone-barrier-k3-tuned-s42/43/44`) are the reference.
+
+| Name | Change from the tuned settings |
+|---|---|
+| A0-all-defaults | every DQN setting back to the Stable-Baselines3 default (64×64, plain DQN, lr 1e-4 constant, batch 32, target update 10,000, 100 warm-up steps, 2% exploration) |
+| A1-net-64x64 | network 64×64 |
+| A2-no-double-dqn | plain DQN target |
+| A3-target-update-10000 | target network copied every 10,000 steps |
+| A4-constant-lr-1e-4 | learning rate 1e-4, constant |
+| A5-batch-32 | batch 32 |
+| A6-exploration-2pct | exploration 2% (20,000 steps), 100 warm-up steps |
+| B1-no-action-masking | no action masking (invalid actions cost an extra 0.20, as in the unmasked runs above) |
+| B2-no-request-features | no request features |
+| B3-rotation-actions | rotation actions (turn left/right, forward) instead of compass moves; 7 actions per drone, 49 joint |
+
+- Measured: success of the final models on seeds 100000–100099, the step of
+  the first 100% checkpoint evaluation (learning speed), and the share of
+  later checkpoint evaluations that stayed at 100% (stability).
+- `experiments/run_ablation.py` trains all 30 runs (six at a time, restartable),
+  evaluates them and writes `runs/ablation/report.md`.
+
+```sh
+OMP_NUM_THREADS=1 caffeinate -i .venv/bin/python experiments/run_ablation.py --parallel 6
+.venv/bin/python experiments/run_ablation.py --report-only   # rebuild the table
+```
+
+### Results (finished 2026-12-12)
+
+Success is for the final models on seeds 100000–100099: 100 episodes per
+training seed, 300 in total. "First 100%" is the training step of the first
+checkpoint evaluation (20 episodes) with 100% success. "Stable" is the share of
+later checkpoint evaluations that were also at 100%.
+
+| Configuration | Final success | Per seed | Steps per success | Best-model success | First 100% (k steps) | Stable |
+|---|---:|---|---:|---:|---|---:|
+| Tuned (reference) | 300/300 | 100, 100, 100 | 16.9 | 300/300 | 520, 540, 450 | 82% |
+| A0-all-defaults | 6/300 | 2, 1, 3 | 66.2 | 49/300 | never ×3 | n/a |
+| A1-net-64x64 | 299/300 | 100, 100, 99 | 22.2 | 300/300 | 530, 450, 790 | 75% |
+| A2-no-double-dqn | 300/300 | 100, 100, 100 | 17.6 | 296/300 | 720, 640, 710 | 85% |
+| A3-target-update-10000 | 75/300 | 46, 2, 27 | 227.0 | 263/300 | 440, 450, 450 | 4% |
+| A4-constant-lr-1e-4 | 298/300 | 100, 100, 98 | 19.4 | 300/300 | 450, 450, 440 | 66% |
+| A5-batch-32 | 283/300 | 93, 93, 97 | 50.5 | 278/300 | 940, 770, 740 | 20% |
+| A6-exploration-2pct | 289/300 | 100, 100, 89 | 29.1 | 270/300 | 750, 410, never | 63% |
+| B1-no-action-masking | 27/300 | 1, 1, 25 | 41.5 | 29/300 | never ×3 | n/a |
+| B2-no-request-features | 131/300 | 36, 40, 55 | 88.2 | 144/300 | never ×3 | n/a |
+| B3-rotation-actions | 222/300 | 84, 77, 61 | 103.4 | 206/300 | never ×3 | n/a |
+
+Observations:
+
+- No single DQN setting explains the fix. Putting any one setting back alone
+  still gives at least 75/300, and five of the six still give 283/300 or more.
+  Putting all of them back together (A0) gives 6/300. The tuning changes
+  make up for each other. This matches the old default two-drone runs, which
+  also failed.
+- The target update interval matters most (A3). These runs reach 100% at
+  checkpoints just as fast as the reference, but then do not stay there (4%
+  stable). The best checkpoints are good (263/300), but the final models
+  collapse to 75/300 and need 227 steps per success. With a target that is
+  10,000 steps old, the learned policy keeps swinging.
+- Batch size 32 (A5) and 2% exploration (A6) still mostly succeed, but they
+  learn more slowly, are less stable, and take longer paths (50 and 29 steps
+  instead of 17). One A6 seed never reached a 100% checkpoint.
+- Network size (A1), Double DQN (A2) and the learning rate schedule (A4) barely
+  change the final result. Without Double DQN the first 100% comes later
+  (640–720k instead of 450–540k). With a constant learning rate the first 100%
+  comes at the same time, but the runs are less stable afterwards (66% instead
+  of 82%). A 64×64 network is enough for this task.
+- The environment design choices matter more than any single hyperparameter.
+  Without action masking (B1) the agent fails even with tuned DQN (27/300).
+  Without request features (B2) it delivers only about two boxes per episode
+  (131/300). Rotation actions (B3) partly work (222/300), but no run reached a
+  100% checkpoint, and the paths are six times longer (103 steps instead of 17).
+- Limitation: three seeds per configuration. Differences of a few episodes
+  (A1, A2, A4) are within seed noise. The large drops (A0, A3, B1, B2, B3) are
+  consistent across all three seeds.
 
 ## Template for the next run
 

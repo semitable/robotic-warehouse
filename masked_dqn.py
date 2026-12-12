@@ -34,8 +34,8 @@ class MaskedDQNPolicy(DQNPolicy):
         return MaskedQNetwork(**net_args).to(self.device)
 
 
-class MaskedDQN(DQN):
-    """Masked DQN; ``double_q`` selects next actions with the online network (Double DQN)."""
+class DoubleDQN(DQN):
+    """DQN with an optional Double DQN target: ``double_q`` selects next actions with the online network."""
 
     def __init__(self, *args, double_q=False, **kwargs):
         self.double_q = double_q
@@ -68,6 +68,10 @@ class MaskedDQN(DQN):
         self._n_updates += gradient_steps
         self.logger.record("train/n_updates", self._n_updates, exclude="tensorboard")
         self.logger.record("train/loss", np.mean(losses))
+
+
+class MaskedDQN(DoubleDQN):
+    """DoubleDQN that only explores, acts and bootstraps through valid actions."""
 
     def _sample_valid_actions(self, observation):
         n = self.action_space.n

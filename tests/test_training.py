@@ -437,3 +437,103 @@ def test_5x7_warehouse_flies_a_rear_box_over_both_barriers(monkeypatch, drones, 
         assert reward == pytest.approx(10 - 0.01 * drones)
     finally:
         env.close()
+
+
+
+def _shaped_barrier_env(drones):
+    """Barrier map: boxes 1, 2 at (0, 0), (2, 0); 3-5 on row 2; goals (0, 4), (2, 4)."""
+    from rware.utils.wrappers import PotentialShaping
+    from train import DEMO_LAYOUTS, make_env
+
+    config = {"env_id": f"rware-tiny-{drones}ag-v2", "layout": DEMO_LAYOUTS["barrier-two-goals"],
+              "action_mode": "compass", "action_cost_mode": "uniform", "action_masking": True,
+              "request_features": True, "target_deliveries": 3, "max_steps": 500,
+              "request_queue_size": 2, "request_pool": [1, 2, 3, 4, 5]}
+    return PotentialShaping(make_env(config), gamma=0.99, scale=0.1)
+
+
+def _place(env, positions, requests):
+    warehouse = env.unwrapped
+    warehouse.request_queue[:] = [warehouse.shelfs[i - 1] for i in requests]
+    for agent, (x, y) in zip(warehouse.agents, positions):
+        agent.x, agent.y, agent.z, agent.carrying_shelf = x, y, 0, None
+    warehouse._recalc_grid()
+    env._potential = env.potential()
+
+
+def test_potential_shaping_rewards_progress_and_keeps_pickup_neutral():
+    from rware.warehouse import CompassAction as A
+
+    env = _shaped_barrier_env(1)
+    try:
+        env.reset(seed=1)
+        _place(env, [(1, 1)], [1, 2])
+        assert env.task_distances() == [2 + 4]  # to box 1 or 2, then box to a goal
+
+        def step(action, distance):
+            _, reward, _, _, info = env.step(action.value)
+            assert env.task_distances() == [distance]
+            return reward - info["unshaped_reward"]
+
+        assert step(A.WEST, 5) == pytest.approx(0.99 * -0.5 + 0.6)
+        assert step(A.EAST, 6) == pytest.approx(0.99 * -0.6 + 0.5)
+        step(A.WEST, 5)
+        step(A.NORTH, 4)
+        # Picking up the requested box leaves the remaining distance unchanged,
+        # so the only shaping is the small (1 - gamma) term.
+        assert step(A.TOGGLE_LOAD, 4) == pytest.approx(0.01 * 0.1 * 4)
+        assert env.unwrapped.agents[0].carrying_shelf is env.unwrapped.shelfs[0]
+        # A full loop never earns more than (1 - gamma) per step.
+        loop = step(A.EAST, 5) + step(A.WEST, 4)
+        assert 0 <= loop < 0.01
+    finally:
+        env.close()
+
+
+def test_potential_shaping_assigns_boxes_jointly_and_zeroes_terminal_potential():
+    from rware.warehouse import CompassAction as A
+
+    env = _shaped_barrier_env(2)
+    try:
+        env.reset(seed=3)
+        warehouse = env.unwrapped
+        # Both drones are nearest to box 3, but the joint assignment sends the
+        # first drone to box 1 (5 + 3 = 8 instead of 3 + 7 = 10).
+        _place(env, [(0, 1), (0, 3)], [1, 3])
+        assert env.task_distances() == [1 + 4, 1 + 2]
+
+        # The first drone carries box 1 after its delivery: back to free cell (0, 0).
+        _place(env, [(0, 3), (2, 1)], [2, 3])
+        first = warehouse.agents[0]
+        first.carrying_shelf = warehouse.shelfs[0]
+        warehouse.shelfs[0].x, warehouse.shelfs[0].y = 0, 3
+        warehouse._recalc_grid()
+        assert env.task_distances() == [3, 5]
+
+        # With box 1 requested, the next step delivers it and ends the episode:
+        # phi(s') = 0, so the shaping is -phi(s) = 0.1 * (1 + 5).
+        warehouse.request_queue[:] = [warehouse.shelfs[0], warehouse.shelfs[2]]
+        warehouse.deliveries_completed = warehouse.target_deliveries - 1
+        env._potential = env.potential()
+        assert env.task_distances() == [1, 5]
+        joint = env.env.env.agent_to_joint_action((A.SOUTH.value, A.NOOP.value))
+        _, reward, terminated, _, info = env.step(joint)
+        assert terminated and info["deliveries"] == warehouse.target_deliveries
+        assert reward - info["unshaped_reward"] == pytest.approx(0.6)
+    finally:
+        env.close()
+
+
+def test_evaluation_summary_counts_only_successful_episode_steps():
+    from train import format_summary, summarize
+
+    results = [{"success": True, "deliveries": 3, "length": 20},
+               {"success": False, "deliveries": 1, "length": 500},
+               {"success": True, "deliveries": 3, "length": 40}]
+    summary = summarize(results)
+    assert summary == {"episodes": 3, "success_rate": pytest.approx(2 / 3),
+                       "mean_deliveries": pytest.approx(7 / 3), "mean_success_steps": 30.0}
+    assert format_summary(summary) == ("3 episodes: success 67% (2/3), mean deliveries 2.33, "
+                                       "mean steps of successful episodes 30.0")
+    assert summarize(results[1:2])["mean_success_steps"] is None
+    assert format_summary(summarize(results[1:2])).endswith("n/a")

@@ -1,5 +1,5 @@
 import math
-from itertools import combinations
+from itertools import combinations, permutations
 
 import gymnasium as gym
 import numpy as np
@@ -231,6 +231,90 @@ class CentralizedWarehouse(gym.Wrapper, gym.utils.RecordConstructorArgs):
         info = self._with_mask(info)
         info["agent_rewards"] = tuple(float(value) for value in rewards)
         return self._observation(info), reward, terminated, truncated, info
+
+
+class PotentialShaping(gym.Wrapper):
+    """Add potential-based reward shaping, F = gamma * phi(s') - phi(s) (Ng et al., 1999).
+
+    phi(s) = -scale * sum over drones of the remaining Manhattan distance of
+    the drone's current task, ignoring altitude because the flight level is
+    open:
+    - empty: to its assigned requested box plus from that box to the nearest
+      goal (so picking up the box does not lower phi). Requests not already
+      carried are assigned to empty drones with the smallest total distance;
+      a drone left without a request contributes zero;
+    - carrying a requested box: to the nearest goal;
+    - carrying any other box: to the nearest free storage cell.
+    Terminal states have phi = 0. The shaping preserves the optimal policy.
+    The unshaped reward is kept in ``info["unshaped_reward"]``.
+    """
+
+    def __init__(self, env, gamma: float, scale: float):
+        super().__init__(env)
+        self.gamma = gamma
+        self.scale = scale
+        warehouse = env.unwrapped
+        self._storage_cells = [(int(x), int(y)) for y, x in np.argwhere(warehouse.highways == 0)]
+        self._potential = 0.0
+
+    @staticmethod
+    def _distance(a, b):
+        return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+    def _nearest(self, start, cells):
+        return min((self._distance(start, cell) for cell in cells), default=0)
+
+    def task_distances(self):
+        """Remaining task distance per drone, in agent ID order."""
+        warehouse = self.env.unwrapped
+        agents = sorted(warehouse.agents, key=lambda agent: agent.id)
+        carried = {agent.carrying_shelf for agent in agents if agent.carrying_shelf}
+        stationary = {(shelf.x, shelf.y) for shelf in warehouse.shelfs if shelf not in carried}
+        free_storage = [cell for cell in self._storage_cells if cell not in stationary]
+        requests = [shelf for shelf in warehouse.request_queue if shelf not in carried]
+        distances = [0] * len(agents)
+        empty = []
+        for index, agent in enumerate(agents):
+            position = (agent.x, agent.y)
+            if agent.carrying_shelf is None:
+                empty.append(index)
+            elif agent.carrying_shelf in warehouse.request_queue:
+                distances[index] = self._nearest(position, warehouse.goals)
+            else:
+                distances[index] = self._nearest(position, free_storage)
+
+        def trip(index, shelf):
+            if shelf is None:
+                return 0
+            agent = agents[index]
+            box = (shelf.x, shelf.y)
+            return self._distance((agent.x, agent.y), box) + self._nearest(box, warehouse.goals)
+
+        if empty:
+            # Pad with None so drones may stay unassigned when requests run out.
+            options = requests + [None] * max(0, len(empty) - len(requests))
+            best = min(permutations(options, len(empty)),
+                       key=lambda chosen: sum(trip(i, shelf) for i, shelf in zip(empty, chosen)))
+            for index, shelf in zip(empty, best):
+                distances[index] = trip(index, shelf)
+        return distances
+
+    def potential(self):
+        return -self.scale * sum(self.task_distances())
+
+    def reset(self, **kwargs):
+        observation, info = self.env.reset(**kwargs)
+        self._potential = self.potential()
+        return observation, info
+
+    def step(self, action):
+        observation, reward, terminated, truncated, info = self.env.step(action)
+        potential = 0.0 if terminated else self.potential()
+        info = dict(info)
+        info["unshaped_reward"] = reward
+        reward = reward + self.gamma * potential - self._potential
+        self._potential = potential
+        return observation, reward, terminated, truncated, info
 
 
 class FlattenAgents(gym.Wrapper):
