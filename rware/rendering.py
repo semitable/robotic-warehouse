@@ -9,7 +9,6 @@ import sys
 
 from gymnasium import error
 import numpy as np
-import six
 
 from rware.warehouse import Direction
 
@@ -74,7 +73,7 @@ def get_display(spec):
     """
     if spec is None:
         return None
-    elif isinstance(spec, six.string_types):
+    elif isinstance(spec, str):
         return pyglet.canvas.Display(spec)
     else:
         raise error.Error(
