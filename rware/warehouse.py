@@ -683,7 +683,10 @@ class Warehouse(gym.Env):
             agent_y = agent.y
         # --- self data
         obs["self"] = {
-            "location": np.array([agent_x, agent_y], dtype=np.int32),
+            "location": np.array(
+                [agent_x, agent_y],
+                dtype=np.float32 if self.normalised_coordinates else np.int32,
+            ),
             "carrying_shelf": [int(agent.carrying_shelf is not None)],
             "direction": agent.dir.value,
             "on_highway": [int(self._is_highway(agent.x, agent.y))],
@@ -696,15 +699,13 @@ class Warehouse(gym.Env):
             if id_ == 0:
                 obs["sensors"][i]["has_agent"] = [0]
                 obs["sensors"][i]["direction"] = 0
-                obs["sensors"][i]["local_message"] = (
-                    self.msg_bits * [0] if self.msg_bits > 0 else None
-                )
+                if self.msg_bits > 0:
+                    obs["sensors"][i]["local_message"] = self.msg_bits * [0]
             else:
                 obs["sensors"][i]["has_agent"] = [1]
                 obs["sensors"][i]["direction"] = self.agents[id_ - 1].dir.value
-                obs["sensors"][i]["local_message"] = (
-                    self.agents[id_ - 1].message if self.msg_bits > 0 else None
-                )
+                if self.msg_bits > 0:
+                    obs["sensors"][i]["local_message"] = self.agents[id_ - 1].message
 
         # find neighboring shelfs:
         for i, id_ in enumerate(shelfs):

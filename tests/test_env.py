@@ -512,6 +512,43 @@ def test_fast_obs_2():
         env.step(env.action_space.sample())
 
 
+@pytest.mark.parametrize("msg_bits", [0, 2])
+@pytest.mark.parametrize("normalised_coordinates", [False, True])
+def test_dict_obs_in_space(msg_bits, normalised_coordinates):
+    env = Warehouse(
+        shelf_columns=1,
+        column_height=3,
+        shelf_rows=3,
+        n_agents=3,
+        msg_bits=msg_bits,
+        sensor_range=1,
+        request_queue_size=5,
+        max_inactivity_steps=None,
+        max_steps=None,
+        reward_type=RewardType.GLOBAL,
+        observation_type=ObservationType.DICT,
+        normalised_coordinates=normalised_coordinates,
+    )
+    height, width = env.grid_size
+    obs, _ = env.reset(seed=0)
+    for _ in range(20):
+        assert env.observation_space.contains(obs)
+
+        env._use_fast_obs()
+        flat_obs = [env._make_obs(agent) for agent in env.agents]
+        env._use_slow_obs()
+        for agent, space, agent_obs, flat in zip(
+            env.agents, env.observation_space, obs, flat_obs
+        ):
+            location = [agent.x, agent.y]
+            if normalised_coordinates:
+                location = [agent.x / (width - 1), agent.y / (height - 1)]
+            assert np.allclose(agent_obs["self"]["location"], location)
+            assert np.allclose(gym.spaces.flatten(space, agent_obs), flat)
+
+        obs, _, _, _, _ = env.step(env.action_space.sample())
+
+
 def test_reproducibility(env_0):
     env = env_0
     episodes_per_seed = 5
