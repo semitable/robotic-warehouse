@@ -932,18 +932,19 @@ class Warehouse(gym.Env):
             self._cur_inactive_steps += 1
         self._cur_steps += 1
 
-        if (
-            self.max_inactivity_steps
-            and self._cur_inactive_steps >= self.max_inactivity_steps
-        ) or (self.max_steps and self._cur_steps >= self.max_steps):
-            done = True
-        else:
-            done = False
-        truncated = False
+        # the task has no terminal state, so both limits truncate the episode
+        terminated = False
+        truncated = bool(
+            (
+                self.max_inactivity_steps
+                and self._cur_inactive_steps >= self.max_inactivity_steps
+            )
+            or (self.max_steps and self._cur_steps >= self.max_steps)
+        )
 
         new_obs = tuple([self._make_obs(agent) for agent in self.agents])
         info = self._get_info()
-        return new_obs, list(rewards), done, truncated, info
+        return new_obs, list(rewards), terminated, truncated, info
 
     def render(self):
         if not self.renderer:

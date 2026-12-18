@@ -24,6 +24,7 @@ for size, diff, agents in _perms:
     register(
         id=f"rware-{size}-{agents}ag{diff}-v2",
         entry_point="rware.warehouse:Warehouse",
+        max_episode_steps=500,
         kwargs={
             "column_height": 8,
             "shelf_rows": _sizes[size][0],
@@ -33,7 +34,7 @@ for size, diff, agents in _perms:
             "sensor_range": 1,
             "request_queue_size": int(agents * _difficulty[diff]),
             "max_inactivity_steps": None,
-            "max_steps": 500,
+            "max_steps": None,  # enforced by gymnasium's TimeLimit
             "reward_type": RewardType.INDIVIDUAL,
         },
     )
@@ -63,6 +64,7 @@ def image_registration():
         register(
             id=f"rware{obs_type}{directional}-{size}-{agents}ag{diff}-v2",
             entry_point="rware.warehouse:Warehouse",
+            max_episode_steps=500,
             kwargs={
                 "column_height": 8,
                 "shelf_rows": _sizes[size][0],
@@ -72,7 +74,7 @@ def image_registration():
                 "sensor_range": 1,
                 "request_queue_size": int(agents * _difficulty[diff]),
                 "max_inactivity_steps": None,
-                "max_steps": 500,
+                "max_steps": None,  # enforced by gymnasium's TimeLimit
                 "reward_type": RewardType.INDIVIDUAL,
                 "observation_type": _observation_type[obs_type],
                 "image_observation_directional": _image_directional[directional],
@@ -110,6 +112,7 @@ def full_registration():
         register(
             id=f"rware{obs_type}{directional}{sensor_range}-{size}-{column_height}h-{agents}ag{diff}-v2",
             entry_point="rware.warehouse:Warehouse",
+            max_episode_steps=500,
             kwargs={
                 "column_height": column_height,
                 "shelf_rows": _sizes[size][0],
@@ -119,7 +122,7 @@ def full_registration():
                 "sensor_range": _sensor_ranges[sensor_range],
                 "request_queue_size": int(agents * _difficulty[diff]),
                 "max_inactivity_steps": None,
-                "max_steps": 500,
+                "max_steps": None,  # enforced by gymnasium's TimeLimit
                 "reward_type": RewardType.INDIVIDUAL,
                 "observation_type": _observation_type[obs_type],
                 "image_observation_directional": _image_directional[directional],
@@ -158,6 +161,7 @@ def full_registration():
         register(
             id=f"rware{obs_type}{directional}{sensor_range}-{rows}x{cols}-{column_height}h-{agents}ag-{req}req-{rew}-v2",
             entry_point="rware.warehouse:Warehouse",
+            max_episode_steps=500,
             kwargs={
                 "column_height": column_height,
                 "shelf_rows": rows,
@@ -167,7 +171,7 @@ def full_registration():
                 "sensor_range": _sensor_ranges[sensor_range],
                 "request_queue_size": req,
                 "max_inactivity_steps": None,
-                "max_steps": 500,
+                "max_steps": None,  # enforced by gymnasium's TimeLimit
                 "reward_type": _rewards[rew],
                 "observation_type": _observation_type[obs_type],
                 "image_observation_directional": _image_directional[directional],
