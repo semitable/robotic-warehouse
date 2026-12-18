@@ -9,7 +9,7 @@ from rware.warehouse import Action
 class FlattenAgents(gym.Wrapper):
     def __init__(self, env):
         super().__init__(env)
-        sa_action_space = [len(Action), *env.msg_bits * (2,)]
+        sa_action_space = [len(Action), *self.unwrapped.msg_bits * (2,)]
         if len(sa_action_space) == 1 and self.unwrapped.n_agents == 1:
             sa_action_space = gym.spaces.Discrete(sa_action_space[0])
         else:
@@ -50,13 +50,16 @@ class FlattenAgents(gym.Wrapper):
 
 class DictAgents(gym.Wrapper):
     def reset(self, **kwargs):
-        observation = super().reset(**kwargs)
+        observation, info = super().reset(**kwargs)
         digits = int(math.log10(self.unwrapped.n_agents)) + 1
-        return {f"agent_{i:{digits}}": obs_i for i, obs_i in enumerate(observation)}
+        observation = {
+            f"agent_{i:0{digits}}": obs_i for i, obs_i in enumerate(observation)
+        }
+        return observation, info
 
     def step(self, action):
         digits = int(math.log10(self.unwrapped.n_agents)) + 1
-        keys = [f"agent_{i:{digits}}" for i in range(self.unwrapped.n_agents)]
+        keys = [f"agent_{i:0{digits}}" for i in range(self.unwrapped.n_agents)]
         assert keys == sorted(action.keys())
 
         # unwrap actions
@@ -67,14 +70,14 @@ class DictAgents(gym.Wrapper):
 
         # wrap observations, rewards and dones
         observation = {
-            f"agent_{i:{digits}}": obs_i for i, obs_i in enumerate(observation)
+            f"agent_{i:0{digits}}": obs_i for i, obs_i in enumerate(observation)
         }
-        reward = {f"agent_{i:{digits}}": rew_i for i, rew_i in enumerate(reward)}
+        reward = {f"agent_{i:0{digits}}": rew_i for i, rew_i in enumerate(reward)}
         done_dict = {
-            f"agent_{i:{digits}}": done for i in range(self.unwrapped.n_agents)
+            f"agent_{i:0{digits}}": done for i in range(self.unwrapped.n_agents)
         }
         truncated_dict = {
-            f"agent_{i:{digits}}": truncated for i in range(self.unwrapped.n_agents)
+            f"agent_{i:0{digits}}": truncated for i in range(self.unwrapped.n_agents)
         }
 
         return observation, reward, done_dict, truncated_dict, info
