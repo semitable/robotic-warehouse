@@ -49,15 +49,42 @@ Below is an illustration of a small (10x20) warehouse with four trained agents. 
 ## Action Space
 In this simulation, robots have the following discrete action space:
 
-A={ Turn Left, Turn Right, Forward, Load/Unload Shelf }
+A={ No-op, Forward, Turn Left, Turn Right, Load/Unload Shelf }
 
-The first three actions allow each robot only to rotate and move forward. Loading/Unloading only works when an agent is beneath a shelf on one of the predesignated locations.
+The actions are indexed from 0 to 4 in this order (see `rware.warehouse.Action`). Forward moves the robot one cell in the direction it is facing, and the turns rotate it in place. Loading/Unloading only works when an agent is beneath a shelf on one of the predesignated locations.
+
+With `msg_bits > 0`, the action of each agent is a `MultiDiscrete([5, 2, ..., 2])`: the movement action followed by the bits of the message it shares with nearby agents.
 
 ## Observation Space
 The observation of an agent is partially observable and consists of a 3x3 (configurable) square centred on the agent. Inside this limited grid, all entities are observable:
 - The location, the rotation and whether the agent is carrying a shelf.
 - The location and rotation of other robots.
 - Shelves and whether they are currently in the request queue.
+
+The square has a side of `2 * sensor_range + 1` cells (`sensor_range=1` by default). By default (`ObservationType.FLATTENED`), each agent observes a vector of length `8 + (2 * sensor_range + 1) ** 2 * (7 + msg_bits)`, i.e. 71 for the registered environments. It starts with the agent's own state:
+
+| Size | Content |
+|------|---------|
+| 2 | Location `x, y`: column from the left and row from the top (scaled to `[0, 1]` with `normalised_coordinates=True`) |
+| 1 | Whether the agent carries a shelf |
+| 4 | Direction, one-hot in the order up, down, left, right |
+| 1 | Whether the agent is on a corridor (highway) cell |
+
+It continues with the following for each cell of the square, read row by row from the top-left corner (the agent's own cell is the middle one):
+
+| Size | Content |
+|------|---------|
+| 1 | Whether an agent is in the cell |
+| 4 | Direction of that agent, one-hot (up if the cell is empty) |
+| `msg_bits` | Message of that agent (zeros if the cell is empty) |
+| 1 | Whether a shelf is in the cell |
+| 1 | Whether that shelf is requested |
+
+Cells outside the warehouse are observed as empty. Absolute positions of other agents and shelves are not part of the observation.
+
+`ObservationType.DICT` gives the same information as a dictionary with a `"self"` entry (`location`, `carrying_shelf`, `direction`, `on_highway`) and a `"sensors"` tuple with one dictionary per cell (`has_agent`, `direction`, `local_message` if `msg_bits > 0`, `has_shelf`, `shelf_requested`). Flattening it with `gymnasium.spaces.flatten` gives the vector above.
+
+`ObservationType.IMAGE` gives each agent an array of shape `(len(image_observation_layers), 2 * sensor_range + 1, 2 * sensor_range + 1)`, with one channel per layer in `image_observation_layers` (by default shelves, requested shelves, agents, goals and accessible cells; see `rware.warehouse.ImageLayer`). With `image_observation_directional=True` (default), the image is rotated so that the agent faces up. `ObservationType.IMAGE_DICT` returns `{"image": ..., "features": ...}`, where the features are the agent's direction (one-hot), whether it is on a corridor cell and whether it carries a shelf. Calling `rware.image_registration()` registers these variants, e.g. `rware-img-tiny-2ag-v2` and `rware-imgdict-tiny-2ag-v2` (`rware-img-Nd-tiny-2ag-v2` for non-directional images).
 
 ## Dynamics: Collisions
 The dynamics of the environment are also of particular interest. Like a real, 3-dimensional warehouse, the robots can move beneath the shelves. Of course, when the robots are loaded, they must use the corridors, avoiding any standing shelves.
@@ -85,7 +112,7 @@ Note that R directly affects the difficulty of the environment. A small R, espec
 
 While RWARE allows fine tuning of multiple parameters when using the Warehouse class, it also registers multiple default environments with Gymnasium for simplicity.
 
-The registered names look like `rware-tiny-2ag-v1` and might cryptic in the beginning, but it is not actually complicated. Every name always starts with rware. Next, the map size is appended as -tiny, -small, -medium, or -large. The number of robots in the map is selected as Xag with X being a number larger than one (e.g. -4ag for 4 agents). A difficulty modifier is optionally appended in the form of -easy or -hard, making requested shelves twice or half the number of agents (see section Rewards). Finally -v2 is the version as required for Gymnasium. In the time of writing all environments are v1, but we will increase it during changes or bugfixes.
+The registered names look like `rware-tiny-2ag-v2` and might seem cryptic in the beginning, but it is not actually complicated. Every name always starts with rware. Next, the map size is appended as -tiny, -small, -medium, or -large. The number of robots in the map is selected as Xag with X between 1 and 19 (e.g. -4ag for 4 agents). A difficulty modifier is optionally appended in the form of -easy or -hard, making requested shelves twice or half the number of agents (see section Rewards). Finally -v2 is the version as required for Gymnasium. At the time of writing all environments are v2, but we will increase it during changes or bugfixes.
 
 A few examples:
 ```python
@@ -130,7 +157,7 @@ This will transform "X"s to shelves and "G"s to goal locations with a result lik
 
 
 
-A detailed explanation of all parameters can be found [here](https://github.com/semitable/robotic-warehouse/blob/4307b1fe3afa26de4ca4003fd04ab1319879832a/robotic_warehouse/warehouse.py#L132)
+A detailed explanation of all parameters can be found in the docstring of `Warehouse.__init__` in [rware/warehouse.py](rware/warehouse.py).
 
 # Installation
 
@@ -148,7 +175,7 @@ pip install -e .
 
 # Getting Started
 
-RWARE was designed to be compatible with Open AI's Gym framework.
+RWARE follows the [Gymnasium](https://gymnasium.farama.org/) API (formerly OpenAI Gym).
 
 Creating the environment is done exactly as one would create a Gym environment:
 
@@ -167,25 +194,25 @@ The `rware:` in the beginning of the environment name tells Gym to import the re
 
 The number of agents, the observation space, and the action space are accessed using:
 ```python
-env.n_agents  # 2
+env.unwrapped.n_agents  # 2
 env.action_space  # Tuple(Discrete(5), Discrete(5))
-env.observation_space  # Tuple(Box(XX,), Box(XX,))
+env.observation_space  # Tuple(Box(-inf, inf, (71,), float32), Box(-inf, inf, (71,), float32))
 ```
 
-The returned spaces are from the Gym library (`gym.spaces`) Each element of the tuple corresponds to an agent, meaning that `len(env.action_space) == env.n_agents` and `len(env.observation_space) == env.n_agents` are always true.
+The returned spaces are from Gymnasium (`gymnasium.spaces`). Each element of the tuple corresponds to an agent, meaning that `len(env.action_space) == env.unwrapped.n_agents` and `len(env.observation_space) == env.unwrapped.n_agents` are always true.
 
-The reset and step functions again are identical to Gym:
+The reset and step functions again are identical to Gymnasium:
 
 ```python
-obs = env.reset()  # a tuple of observations
+obs, info = env.reset(seed=42)  # a tuple of observations
 
 actions = env.action_space.sample()  # the action space can be sampled
 print(actions)  # (1, 0)
-n_obs, reward, done, info = env.step(actions)
-print(done)    # False
+obs, reward, terminated, truncated, info = env.step(actions)
+print(terminated, truncated)  # False False
 print(reward)  # [0.0, 0.0]
 ```
-which leaves as to the only difference with Gym: the rewards and the done flag are lists, and each element corresponds to the respective agent.
+which leaves as the only difference with Gymnasium: the rewards are a list, and each element corresponds to the respective agent, while `terminated` and `truncated` are single booleans for all agents. Episodes of the registered environments end after 500 steps.
 
 Finally, the environment can be rendered for debugging purposes:
 ```python
