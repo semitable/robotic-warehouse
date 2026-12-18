@@ -336,17 +336,17 @@ def test_obs_space_4():
 def test_inactivity_0(env_0):
     env = env_0
     for i in range(9):
-        _, _, done, _, _ = env.step([Action.NOOP])
-        assert not done
-    _, _, done, _, _ = env.step([Action.NOOP])
-    assert done
+        _, _, terminated, truncated, _ = env.step([Action.NOOP])
+        assert not terminated and not truncated
+    _, _, terminated, truncated, _ = env.step([Action.NOOP])
+    assert truncated and not terminated
 
 
 def test_inactivity_1(env_0):
     env = env_0
     for i in range(4):
-        _, _, done, _, _ = env.step([Action.NOOP])
-        assert not done
+        _, _, terminated, truncated, _ = env.step([Action.NOOP])
+        assert not terminated and not truncated
 
     (
         _,
@@ -357,11 +357,11 @@ def test_inactivity_1(env_0):
     ) = env.step([Action.FORWARD])
     assert reward[0] == pytest.approx(1.0)
     for i in range(9):
-        _, _, done, _, _ = env.step([Action.NOOP])
-        assert not done
+        _, _, terminated, truncated, _ = env.step([Action.NOOP])
+        assert not terminated and not truncated
 
-    _, _, done, _, _ = env.step([Action.NOOP])
-    assert done
+    _, _, terminated, truncated, _ = env.step([Action.NOOP])
+    assert truncated and not terminated
 
 
 @pytest.mark.parametrize("time_limit,", [1, 100, 200])
@@ -381,26 +381,44 @@ def test_time_limit(time_limit):
     env.reset()
 
     for _ in range(time_limit - 1):
-        _, _, done, _, _ = env.step(env.action_space.sample())
-        assert not done
+        _, _, terminated, truncated, _ = env.step(env.action_space.sample())
+        assert not terminated and not truncated
 
-    _, _, done, _, _ = env.step(env.action_space.sample())
-    assert done
+    _, _, terminated, truncated, _ = env.step(env.action_space.sample())
+    assert truncated and not terminated
 
 
 def test_inactivity_2(env_0):
     env = env_0
     for i in range(9):
-        _, _, done, _, _ = env.step([Action.NOOP])
-        assert not done
-    _, _, done, _, _ = env.step([Action.NOOP])
-    assert done
+        _, _, terminated, truncated, _ = env.step([Action.NOOP])
+        assert not terminated and not truncated
+    _, _, terminated, truncated, _ = env.step([Action.NOOP])
+    assert truncated and not terminated
     env.reset()
     for i in range(9):
-        _, _, done, _, _ = env.step([Action.NOOP])
-        assert not done
-    _, _, done, _, _ = env.step([Action.NOOP])
-    assert done
+        _, _, terminated, truncated, _ = env.step([Action.NOOP])
+        assert not terminated and not truncated
+    _, _, terminated, truncated, _ = env.step([Action.NOOP])
+    assert truncated and not terminated
+
+
+@pytest.mark.parametrize("max_episode_steps", [None, 100, 1000])
+def test_registered_time_limit(max_episode_steps):
+    kwargs = {}
+    if max_episode_steps is not None:
+        kwargs["max_episode_steps"] = max_episode_steps
+    env = gym.make("rware-tiny-2ag-v2", **kwargs)
+    limit = max_episode_steps or 500
+    assert env.spec.max_episode_steps == limit
+
+    env.reset(seed=0)
+    for _ in range(limit - 1):
+        _, _, terminated, truncated, _ = env.step(env.action_space.sample())
+        assert not terminated and not truncated
+
+    _, _, terminated, truncated, _ = env.step(env.action_space.sample())
+    assert truncated and not terminated
 
 
 def test_fast_obs_0():

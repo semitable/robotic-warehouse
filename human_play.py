@@ -53,7 +53,7 @@ class InteractiveRWAREEnv:
         max_steps,
         display_info: bool = True,
     ):
-        self.env = gym.make(env, render_mode="human", max_steps=max_steps)
+        self.env = gym.make(env, render_mode="human", max_episode_steps=max_steps)
         self.n_agents = self.env.unwrapped.n_agents
         self.running = True
         self.current_agent_index = 0
